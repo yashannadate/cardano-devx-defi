@@ -1,27 +1,9 @@
 import { existsSync } from "node:fs";
 
 import {
-  launchParts,
-  lockParts,
-  lovelaceSpendingLimitScript,
-  lovelaceSpendingPeriodLimitScript,
-  SETTINGS_TOKEN_NAME,
-  type SettingsDatum,
-  type SettingsParams,
-  settingsScript,
-  settingsScriptAddress,
-  slotStart,
-  smartWalletScript,
-  smartWalletScriptAddress,
+  cancelParts,
   spendingPeriodStateToData,
-  type VestingDatum,
-  vestingScriptAddress,
-  type WalletConfig,
   type WalletDatum,
-  type WalletParams,
-  walletConfigToData,
-  walletDepositParts,
-  walletMintParts,
   walletSpendParts,
 } from "@contracts-library/meshjs";
 import {
@@ -30,15 +12,26 @@ import {
   deserializeAddress,
   MeshWallet,
   type Protocol,
-  resolveScriptHash,
   TxBuilder,
-  type UTxO,
   YaciProvider,
 } from "@meshsdk/core";
 import { config as loadDotenv } from "dotenv";
 import { describe, expect, it } from "vitest";
 
 import { resolveNetwork } from "./node.js";
+import {
+  claimStream,
+  computeNextPeriodState,
+  computeReleaseValidityWindow,
+  createTreasury,
+  getChainTip,
+  recoverStream,
+  recoverStreamParts,
+  releaseStream,
+  releaseStreamParts,
+  subtractLovelaceFromAssets,
+  waitForChainTimeMs,
+} from "./ourogrants.js";
 
 // Load connection details from the shared root ../.env (without reading or
 // printing any secret files). In `just test`, devnet-test.sh sets INDEXER_URL
@@ -68,7 +61,7 @@ async function isDevnetReachable(url: string): Promise<boolean> {
 const reachable = await isDevnetReachable(indexerUrl);
 
 if (requireDevnet && indexerUrl !== "" && !reachable) {
-  describe("OuroGrants ContractsLibrary Yaci e2e", () => {
+  describe("OuroGrants Yaci e2e", () => {
     it("requires a reachable devnet when CARDANO_INIT_REQUIRE_DEVNET is set", () => {
       throw new Error(
         `CARDANO_INIT_REQUIRE_DEVNET is set, but devnet at ${indexerUrl} is unreachable.`,
@@ -77,7 +70,6 @@ if (requireDevnet && indexerUrl !== "" && !reachable) {
   });
 }
 
-const WALLET_TOKEN_NAME = "57414c4c4554"; // hex "WALLET"
 const ADA = 1_000_000n;
 const NETWORK_ID = 0 as const;
 
@@ -155,40 +147,9 @@ async function createFundedAccount(
   );
 }
 
-async function waitForTx(
-  provider: YaciProvider,
-  txHash: string,
-  timeoutMs = 90_000,
-): Promise<UTxO[]> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const outputs = await provider.fetchUTxOs(txHash);
-      if (outputs.length > 0) return outputs;
-    } catch {
-      // Not indexed yet.
-    }
-    await sleep(1_000);
-  }
-  throw new Error(`Transaction ${txHash} was not confirmed within ${timeoutMs}ms`);
-}
-
-function largestUtxo(utxos: UTxO[]): UTxO {
-  if (utxos.length === 0) throw new Error("Expected at least one UTxO");
-  return [...utxos].sort((a, b) => Number(lovelaceOf(b) - lovelaceOf(a)))[0];
-}
-
-function lovelaceOf(utxo: UTxO): bigint {
-  const entry = utxo.output.amount.find((a) => a.unit === "lovelace");
+function lovelaceInAssets(amount: Asset[]): bigint {
+  const entry = amount.find((a) => a.unit === "lovelace");
   return BigInt(entry?.quantity ?? "0");
-}
-
-function minusLovelace(amount: Asset[], lovelace: bigint): Asset[] {
-  return amount.map((a) =>
-    a.unit === "lovelace"
-      ? { unit: "lovelace", quantity: (BigInt(a.quantity) - lovelace).toString() }
-      : a,
-  );
 }
 
 function collectMetrics(
@@ -249,7 +210,7 @@ function collectMetrics(
 (reachable ? describe : describe.skip)(
   "OuroGrants ContractsLibrary v0.2.0 Yaci e2e",
   () => {
-    it("creates settings, mints a 2-of-3 smart wallet with both lovelace limits, spends from it, and locks linear vesting", async () => {
+    it("runs create, release, partial claim, post-recovery cancel, and rejects invalid spends", async () => {
       const provider = new YaciProvider(indexerUrl, adminUrl);
       const protocolParams = await provider.fetchProtocolParameters();
       const network = await resolveNetwork(
@@ -263,278 +224,306 @@ function collectMetrics(
       );
       const txBuilder = new TxBuilder({ network, provider });
 
-      const admin = await createFundedAccount(provider);
-      const member1 = await createFundedAccount(provider);
+      const admin = await createFundedAccount(provider, ["10", "10000"]);
+      const locker = await createFundedAccount(provider, ["10", "50"]);
+      const member1 = await createFundedAccount(provider, ["10", "10000"]);
       const member2 = await createSignerAccount(provider);
       const member3 = await createSignerAccount(provider);
-      const beneficiary = await createSignerAccount(provider);
+      const beneficiary = await createFundedAccount(provider, ["10", "50"]);
 
       const allMetrics: TxMetrics[] = [];
 
-      // 1. Create Settings holding the 2-of-3 WalletConfig.
-      const settingsSeed = largestUtxo(await admin.wallet.getUtxos());
-      const settingsParams: SettingsParams = {
-        seedUtxo: settingsSeed.input,
-        proposeAuth: { kind: "key", hash: admin.keyHash },
-        applyAuth: { kind: "key", hash: admin.keyHash },
-        applyDelay: 4_000,
-        settingsTokenName: SETTINGS_TOKEN_NAME,
-      };
-      const settings = settingsScript(settingsParams);
-      const settingsAddr = settingsScriptAddress(settings, NETWORK_ID);
-      const settingsPolicy = resolveScriptHash(settings.code, settings.version);
+      const intervalMs = 300_000; // 5-minute fixed period
+      const maxPeriodSpend = 15n * ADA;
+      const maxRelease = 10n * ADA;
+      const minDurationMs = 10_000;
+      const minGraceMs = 4_000;
+      const initialDepositLovelace = 25n * ADA;
 
-      const walletConfig: WalletConfig = {
+      // 1. Create Treasury: settings.launch + smart_wallet.mint (registering
+      //    lovelace_spending_period_limit & stream_guard for withdraw-0) + deposit.
+      const created = await createTreasury({
+        provider,
+        network,
+        payer: admin.wallet,
+        adminWallet: admin.wallet,
+        admin: { kind: "key", hash: admin.keyHash },
+        locker: { kind: "key", hash: locker.keyHash },
         members: [member1.keyHash, member2.keyHash, member3.keyHash],
         threshold: 2,
-      };
-      const settingsDatum: SettingsDatum = {
-        current: walletConfigToData(walletConfig),
-        next: null,
-        nextApply: null,
-      };
-
-      const settingsBuilt = await txBuilder.build(
-        launchParts({
-          script: settings,
-          seedUtxo: settingsSeed,
-          datum: settingsDatum,
-          applyAuth: { kind: "key", hash: admin.keyHash },
-          networkId: NETWORK_ID,
-          minUtxoLovelace: 2_000_000n,
-        }),
-        { payer: admin.wallet },
-      );
-      await settingsBuilt.sign({ signers: [admin.wallet], partial: false });
-      allMetrics.push(
-        collectMetrics("1. settings.launch", settingsBuilt, protocolParams),
-      );
-      await settingsBuilt.submit();
-      const settingsOutputs = await waitForTx(provider, settingsBuilt.txHash);
-      const settingsUtxo = settingsOutputs.find(
-        (u) => u.output.address === settingsAddr,
-      );
-      expect(settingsUtxo).toBeDefined();
-      expect(
-        settingsUtxo!.output.amount.some(
-          (a) =>
-            a.unit === settingsPolicy + SETTINGS_TOKEN_NAME &&
-            a.quantity === "1",
-        ),
-      ).toBe(true);
-
-      // 2. Mint 2-of-3 smart wallet with both lovelace limit spender scripts.
-      const walletSeed = largestUtxo(await admin.wallet.getUtxos());
-      const walletParams: WalletParams = {
-        seedUtxo: walletSeed.input,
-        settingsPolicy,
-        settingsTokenName: SETTINGS_TOKEN_NAME,
-        walletTokenName: WALLET_TOKEN_NAME,
-        admin: { kind: "key", hash: admin.keyHash },
-      };
-      const walletScript = smartWalletScript(walletParams);
-      const walletAddr = smartWalletScriptAddress(walletScript, NETWORK_ID);
-      const walletHash = resolveScriptHash(
-        walletScript.code,
-        walletScript.version,
-      );
-
-      const perTxLimitLovelace = 10_000_000; // strict upper bound (< 10 ADA)
-      const periodIntervalMs = 86_400_000; // 24h fixed period in POSIX ms
-      const periodMaxSpendLovelace = 15_000_000; // <= 15 ADA per period
-
-      const spendingLimitScript = lovelaceSpendingLimitScript({
-        wallet: { kind: "script", hash: walletHash },
-        walletTokenName: WALLET_TOKEN_NAME,
-        bound: perTxLimitLovelace,
+        intervalMs,
+        maxPeriodSpend,
+        maxRelease,
+        minDurationMs,
+        minGraceMs,
+        initialDepositLovelace,
+        networkId: NETWORK_ID,
       });
-      const spendingLimitHash = resolveScriptHash(
-        spendingLimitScript.code,
-        spendingLimitScript.version,
-      );
 
-      const periodLimitScript = lovelaceSpendingPeriodLimitScript({
-        wallet: { kind: "script", hash: walletHash },
-        walletTokenName: WALLET_TOKEN_NAME,
-        interval: periodIntervalMs,
-        maxSpend: periodMaxSpendLovelace,
-      });
-      const periodLimitHash = resolveScriptHash(
-        periodLimitScript.code,
-        periodLimitScript.version,
-      );
+      let treasury = created.treasury;
 
-      const initialWalletDatum: WalletDatum = {
-        spenders: [
-          { scriptHash: spendingLimitHash, data: 0 },
-          {
-            scriptHash: periodLimitHash,
-            data: spendingPeriodStateToData({ period: 0, accSpend: 0 }),
-          },
-        ],
-        depositors: [],
-      };
-
-      const mintBuilt = await txBuilder.build(
-        walletMintParts({
-          script: walletScript,
-          walletTokenName: WALLET_TOKEN_NAME,
-          seedUtxo: walletSeed,
-          datum: initialWalletDatum,
-          admin: { kind: "key", hash: admin.keyHash },
-          registerScripts: [spendingLimitScript, periodLimitScript],
-          networkId: NETWORK_ID,
-        }),
-        { payer: admin.wallet },
-      );
-      await mintBuilt.sign({ signers: [admin.wallet], partial: false });
       allMetrics.push(
-        collectMetrics("2. smart_wallet.mint", mintBuilt, protocolParams),
-      );
-      await mintBuilt.submit();
-      const mintOutputs = await waitForTx(provider, mintBuilt.txHash);
-      const mintedWalletUtxo = mintOutputs.find(
-        (u) => u.output.address === walletAddr,
-      );
-      expect(mintedWalletUtxo).toBeDefined();
-      expect(
-        mintedWalletUtxo!.output.amount.some(
-          (a) =>
-            a.unit === walletHash + WALLET_TOKEN_NAME && a.quantity === "1",
+        collectMetrics(
+          "1. settings.launch",
+          created.builtTxs.settingsLaunch,
+          protocolParams,
         ),
-      ).toBe(true);
-
-      // 3. Deposit 25 ADA into the smart wallet so it can fund payouts.
-      const depositLovelace = 25n * ADA;
-      const depositBuilt = await txBuilder.build(
-        walletDepositParts({
-          script: walletScript,
-          walletUtxo: mintedWalletUtxo!,
-          datum: initialWalletDatum,
-          deposit: [
-            { unit: "lovelace", quantity: depositLovelace.toString() },
-          ],
-        }),
-        { payer: admin.wallet },
-      );
-      await depositBuilt.sign({ signers: [admin.wallet], partial: false });
-      allMetrics.push(
-        collectMetrics("3. smart_wallet.deposit", depositBuilt, protocolParams),
-      );
-      await depositBuilt.submit();
-      const depositOutputs = await waitForTx(provider, depositBuilt.txHash);
-      const fundedWalletUtxo = depositOutputs.find(
-        (u) => u.output.address === walletAddr,
-      );
-      expect(fundedWalletUtxo).toBeDefined();
-      expect(lovelaceOf(fundedWalletUtxo!)).toBe(
-        lovelaceOf(mintedWalletUtxo!) + depositLovelace,
+        collectMetrics(
+          "2. smart_wallet.mint",
+          created.builtTxs.walletMint,
+          protocolParams,
+        ),
+        collectMetrics(
+          "3. smart_wallet.deposit",
+          created.builtTxs.deposit!,
+          protocolParams,
+        ),
       );
 
-      // 4. Spend 5 ADA from the 2-of-3 smart wallet with both lovelace limit scripts.
-      const latestBlock = (await provider.get("blocks/latest")) as {
-        time: number;
-      };
-      const chainNowMs = Number(latestBlock.time) * 1000;
-      const validFrom = slotStart(txBuilder, chainNowMs);
-      const periodEnd =
-        (Math.floor(validFrom / periodIntervalMs) + 1) * periodIntervalMs;
-      const validUntil = slotStart(
-        txBuilder,
-        Math.min(validFrom + 60_000, periodEnd - 1_000),
-      );
-      expect(validUntil).toBeGreaterThan(validFrom);
-      expect(validUntil).toBeLessThanOrEqual(periodEnd);
-
-      const payoutLovelace = 5n * ADA;
-      const nextWalletDatum: WalletDatum = {
-        spenders: [
-          { scriptHash: spendingLimitHash, data: 0 },
-          {
-            scriptHash: periodLimitHash,
-            data: spendingPeriodStateToData({
-              period: periodEnd,
-              accSpend: Number(payoutLovelace),
-            }),
-          },
-        ],
-        depositors: [],
-      };
-
-      const spendBuilt = await txBuilder.build(
-        walletSpendParts({
-          script: walletScript,
-          walletUtxo: fundedWalletUtxo!,
-          settingsUtxo: settingsUtxo!,
-          datum: nextWalletDatum,
-          payoutAddress: member1.address,
-          payoutAmount: [
-            { unit: "lovelace", quantity: payoutLovelace.toString() },
-          ],
-          changeAmount: minusLovelace(
-            fundedWalletUtxo!.output.amount,
-            payoutLovelace,
-          ),
-          signers: [member1.keyHash, member2.keyHash],
-          spenderScripts: [spendingLimitScript, periodLimitScript],
-          validFrom,
-          validUntil,
-        }),
-        { payer: member1.wallet },
-      );
-
-      // Verify 2-of-3 requires two member signatures before submission.
-      await spendBuilt.sign({ signers: [member1.wallet], partial: true });
-      expect(spendBuilt.missing.map((k) => k.keyHash)).toEqual([
-        member2.keyHash,
+      expect(treasury.walletDatum.spenders.map((s) => s.scriptHash)).toEqual([
+        treasury.hashes.periodLimitHash,
+        treasury.hashes.streamGuardHash,
       ]);
-      await spendBuilt.sign({ signers: [member2.wallet], partial: false });
-      expect(spendBuilt.missing).toHaveLength(0);
-
-      allMetrics.push(
-        collectMetrics("4. smart_wallet.spend", spendBuilt, protocolParams),
-      );
-      await spendBuilt.submit();
-      const spendOutputs = await waitForTx(provider, spendBuilt.txHash);
-      const spentWalletUtxo = spendOutputs.find(
-        (u) => u.output.address === walletAddr,
-      );
-      expect(spentWalletUtxo).toBeDefined();
-      expect(lovelaceOf(spentWalletUtxo!)).toBe(
-        lovelaceOf(fundedWalletUtxo!) - payoutLovelace,
+      expect(lovelaceInAssets(treasury.walletUtxo.output.amount)).toBe(
+        2n * ADA + initialDepositLovelace,
       );
 
-      // 5. Lock one linear vesting UTxO using the 5 ADA grant payout.
-      const vestingDatum: VestingDatum = {
+      // 2. Release an 8 ADA vesting stream to beneficiary from the 2-of-3 wallet.
+      const releaseAmount = 8n * ADA;
+      const durationMs = 15_000;
+      const graceMs = 5_000;
+      const released = await releaseStream({
+        provider,
+        network,
+        payer: member1.wallet,
+        treasury,
+        coSignerWallets: [member1.wallet, member2.wallet],
+        signerKeyHashes: [member1.keyHash, member2.keyHash],
         beneficiary: { kind: "key", hash: beneficiary.keyHash },
-        locker: { kind: "key", hash: admin.keyHash },
-        vesting: [{ policyId: "", assetName: "", total: payoutLovelace }],
-        startTime: validFrom,
-        endTime: validFrom + 60_000,
-        recoveryTime: validFrom + 120_000,
-      };
-      const vestingAddr = vestingScriptAddress(NETWORK_ID);
+        amountLovelace: releaseAmount,
+        durationMs,
+        graceMs,
+        ttlMs: 8_000,
+        minRemainingInPeriodMs: 60_000,
+      });
 
-      const lockBuilt = await txBuilder.build(
-        lockParts({
-          datum: vestingDatum,
-          networkId: NETWORK_ID,
-        }),
-        { payer: member1.wallet },
-      );
-      await lockBuilt.sign({ signers: [member1.wallet], partial: false });
+      treasury = released.treasury;
+      const stream = released.stream;
+
       allMetrics.push(
-        collectMetrics("5. linear_vesting.lock", lockBuilt, protocolParams),
+        collectMetrics("4. ourogrants.release", released.built, protocolParams),
       );
-      await lockBuilt.submit();
-      const lockOutputs = await waitForTx(provider, lockBuilt.txHash);
-      const vestingUtxo = lockOutputs.find(
-        (u) => u.output.address === vestingAddr,
+
+      expect(lovelaceInAssets(treasury.walletUtxo.output.amount)).toBe(
+        2n * ADA + initialDepositLovelace - releaseAmount,
       );
-      expect(vestingUtxo).toBeDefined();
-      expect(lovelaceOf(vestingUtxo!)).toBe(payoutLovelace);
-      expect(vestingUtxo!.output.plutusData).toBeDefined();
-      expect(allMetrics).toHaveLength(5);
-    }, 180_000);
+      expect(treasury.periodState.accSpend).toBe(Number(releaseAmount));
+      expect(lovelaceInAssets(stream.vestingUtxo.output.amount)).toBe(
+        releaseAmount,
+      );
+      expect(stream.vestingUtxo.output.plutusData).toBeDefined();
+
+      // 3. Rejection checks while the vesting stream clock ticks toward startTime.
+      const rejTip = await getChainTip(provider, txBuilder);
+      const rejWindow = computeReleaseValidityWindow(
+        txBuilder,
+        rejTip.timeMs,
+        treasury.intervalMs,
+        10_000,
+      );
+
+      // 3a. Direct payment out of treasury to a normal pubkey address -> rejected by stream_guard.
+      const directPayAmount = 5n * ADA;
+      const directNextPeriod = computeNextPeriodState(
+        treasury.periodState,
+        rejWindow.periodEnd,
+        directPayAmount,
+      );
+      const directNextDatum: WalletDatum = {
+        spenders: [
+          {
+            scriptHash: treasury.hashes.periodLimitHash,
+            data: spendingPeriodStateToData(directNextPeriod),
+          },
+          {
+            scriptHash: treasury.hashes.streamGuardHash,
+            data: 0,
+          },
+        ],
+        depositors: [],
+      };
+      await expect(
+        txBuilder.build(
+          walletSpendParts({
+            script: treasury.scripts.wallet,
+            walletUtxo: treasury.walletUtxo,
+            settingsUtxo: treasury.settingsUtxo,
+            datum: directNextDatum,
+            payoutAddress: member1.address,
+            payoutAmount: [
+              { unit: "lovelace", quantity: directPayAmount.toString() },
+            ],
+            changeAmount: subtractLovelaceFromAssets(
+              treasury.walletUtxo.output.amount,
+              directPayAmount,
+            ),
+            signers: [member1.keyHash, member2.keyHash],
+            spenderScripts: [
+              treasury.scripts.periodLimit,
+              treasury.scripts.streamGuard,
+            ],
+            validFrom: rejWindow.validFrom,
+            validUntil: rejWindow.validUntil,
+          }),
+          { payer: member1.wallet },
+        ),
+      ).rejects.toThrow();
+
+      // 3b. Release above per-release maxRelease (12 ADA > 10 ADA) -> rejected by stream_guard.
+      const overMaxRelease = releaseStreamParts({
+        treasury,
+        beneficiary: { kind: "key", hash: beneficiary.keyHash },
+        amountLovelace: 12n * ADA,
+        signerKeyHashes: [member1.keyHash, member2.keyHash],
+        validFrom: rejWindow.validFrom,
+        validUntil: rejWindow.validUntil,
+        periodEnd: rejWindow.periodEnd,
+        durationMs,
+        graceMs,
+        enforcePolicyChecks: false,
+      });
+      await expect(
+        txBuilder.build(overMaxRelease.parts, { payer: member1.wallet }),
+      ).rejects.toThrow();
+
+      // 3c. Release above period maxPeriodSpend (8 + 8 = 16 ADA > 15 ADA) -> rejected by period limit.
+      expect(rejWindow.periodEnd).toBe(treasury.periodState.period);
+      const overPeriodCap = releaseStreamParts({
+        treasury,
+        beneficiary: { kind: "key", hash: beneficiary.keyHash },
+        amountLovelace: 8n * ADA,
+        signerKeyHashes: [member1.keyHash, member2.keyHash],
+        validFrom: rejWindow.validFrom,
+        validUntil: rejWindow.validUntil,
+        periodEnd: rejWindow.periodEnd,
+        durationMs,
+        graceMs,
+        enforcePolicyChecks: false,
+      });
+      await expect(
+        txBuilder.build(overPeriodCap.parts, { payer: member1.wallet }),
+      ).rejects.toThrow();
+
+      // 3d. Insufficient signers (1-of-3 on 2-of-3 smart wallet):
+      //     (i) on-chain M-of-N validator rejects building with only 1 required signer;
+      //     (ii) partial: false rejects signing when only 1 of 2 required signers signs.
+      const oneSignerRelease = releaseStreamParts({
+        treasury,
+        beneficiary: { kind: "key", hash: beneficiary.keyHash },
+        amountLovelace: 4n * ADA,
+        signerKeyHashes: [member1.keyHash],
+        validFrom: rejWindow.validFrom,
+        validUntil: rejWindow.validUntil,
+        periodEnd: rejWindow.periodEnd,
+        durationMs,
+        graceMs,
+      });
+      await expect(
+        txBuilder.build(oneSignerRelease.parts, { payer: member1.wallet }),
+      ).rejects.toThrow();
+
+      const twoSignerRelease = releaseStreamParts({
+        treasury,
+        beneficiary: { kind: "key", hash: beneficiary.keyHash },
+        amountLovelace: 4n * ADA,
+        signerKeyHashes: [member1.keyHash, member2.keyHash],
+        validFrom: rejWindow.validFrom,
+        validUntil: rejWindow.validUntil,
+        periodEnd: rejWindow.periodEnd,
+        durationMs,
+        graceMs,
+      });
+      const builtTwoSigner = await txBuilder.build(twoSignerRelease.parts, {
+        payer: member1.wallet,
+      });
+      await expect(
+        builtTwoSigner.sign({ signers: [member1.wallet], partial: false }),
+      ).rejects.toThrow();
+
+      // 4. Wait until partway through [startTime, endTime] and perform a partial claim.
+      await waitForChainTimeMs(
+        provider,
+        stream.datum.startTime + 4_000,
+        txBuilder,
+        { timeoutMs: 60_000 },
+      );
+
+      const claimed = await claimStream({
+        provider,
+        network,
+        payer: beneficiary.wallet,
+        beneficiaryWallet: beneficiary.wallet,
+        stream,
+      });
+
+      allMetrics.push(
+        collectMetrics("5. ourogrants.claim", claimed.built, protocolParams),
+      );
+
+      expect(claimed.remainingStream).not.toBeNull();
+      const remainingStream = claimed.remainingStream!;
+      const remainingLovelace = lovelaceInAssets(
+        remainingStream.vestingUtxo.output.amount,
+      );
+      expect(remainingLovelace).toBeGreaterThanOrEqual(1_500_000n);
+      expect(remainingLovelace).toBeLessThan(releaseAmount);
+
+      // 5. Verify recover is rejected before recovery_time, then recover after recovery_time.
+      expect(() =>
+        recoverStreamParts({
+          vestingUtxo: remainingStream.vestingUtxo,
+          datum: remainingStream.datum,
+          validFrom: remainingStream.datum.recoveryTime,
+        }),
+      ).toThrow(/Cannot recover/);
+      await expect(
+        txBuilder.build(
+          cancelParts({
+            vestingUtxo: remainingStream.vestingUtxo,
+            datum: remainingStream.datum,
+            validFrom: remainingStream.datum.recoveryTime,
+          }),
+          { payer: locker.wallet },
+        ),
+      ).rejects.toThrow();
+
+      const recovered = await recoverStream({
+        provider,
+        network,
+        payer: locker.wallet,
+        lockerWallet: locker.wallet,
+        stream: remainingStream,
+        waitForRecovery: true,
+        waitTimeoutMs: 90_000,
+      });
+
+      allMetrics.push(
+        collectMetrics("6. ourogrants.recover", recovered.built, protocolParams),
+      );
+
+      const postRecoverVestingUtxos = await provider.fetchAddressUTxOs(
+        treasury.addresses.vestingAddress,
+      );
+      expect(
+        postRecoverVestingUtxos.some(
+          (u) =>
+            u.input.txHash === remainingStream.vestingUtxo.input.txHash &&
+            u.input.outputIndex ===
+              remainingStream.vestingUtxo.input.outputIndex,
+        ),
+      ).toBe(false);
+
+      expect(allMetrics).toHaveLength(6);
+    }, 240_000);
   },
 );
