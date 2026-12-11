@@ -1,0 +1,1301 @@
+import {
+  authorizationParts,
+  cancelParts,
+  claimParts,
+  type Credential,
+  credentialToData,
+  invokeWithdrawalScript,
+  launchParts,
+  lockParts,
+  lovelaceSpendingPeriodLimitScript,
+  registerWithdrawalScript,
+  type ScriptAuthorizer,
+  SETTINGS_TOKEN_NAME,
+  type SettingsDatum,
+  settingsScript,
+  settingsScriptAddress,
+  slotStart,
+  smartWalletScript,
+  smartWalletScriptAddress,
+  type SpendingPeriodState,
+  spendingPeriodStateToData,
+  type VestingDatum,
+  vestingScript,
+  vestingScriptAddress,
+  type WalletConfig,
+  walletConfigToData,
+  type WalletDatum,
+  walletDatumToData,
+  walletDepositParts,
+  walletMintRedeemer,
+  walletSpendRedeemer,
+} from "@contracts-library/meshjs";
+import {
+  applyParamsToScript,
+  type Asset,
+  type BuiltTx,
+  type Data,
+  guard,
+  type IFetcher,
+  type ISubmitter,
+  type MeshFormatWallet,
+  mint,
+  output,
+  type PartEntry,
+  type PlutusScript,
+  type Provider,
+  referenceInput,
+  resolveScriptHash,
+  type Signer,
+  spend,
+  TxBuilder,
+  type TxBuilderOptions,
+  type UTxO,
+  validity,
+} from "@meshsdk/core";
+
+import {
+  type Blueprint,
+  bundledBlueprint,
+  findValidator,
+  hasBundledBlueprint,
+  LANGUAGE_VERSION,
+} from "./contract.js";
+
+export type NetworkConfig = TxBuilderOptions["network"];
+
+export const DEFAULT_WALLET_TOKEN_NAME = "57414c4c4554"; // hex "WALLET"
+export const DEFAULT_SETTINGS_MIN_LOVELACE = 2_000_000n;
+export const DEFAULT_WALLET_MIN_LOVELACE = 2_000_000n;
+export const DEFAULT_VESTING_MIN_LOVELACE = 1_500_000n;
+export const DEFAULT_SETTINGS_APPLY_DELAY_MS = 4_000;
+export const DEFAULT_RELEASE_TTL_MS = 20_000;
+export const STREAM_GUARD_VALIDATOR_SUFFIX = "stream_guard.withdraw";
+
+export type TreasuryPayer = MeshFormatWallet & Signer;
+
+export interface StreamGuardParams {
+  wallet: Credential;
+  walletTokenName: string;
+  vestingHash: string;
+  locker: Credential;
+  maxRelease: bigint;
+  minDuration: number;
+  minGrace: number;
+}
+
+export interface TreasuryScriptParams {
+  settingsSeedUtxo: UTxO["input"];
+  walletSeedUtxo: UTxO["input"];
+  admin: Credential;
+  locker: Credential;
+  proposeAuth?: Credential;
+  applyAuth?: Credential;
+  applyDelayMs?: number;
+  intervalMs: number;
+  maxPeriodSpend: bigint;
+  maxRelease: bigint;
+  minDurationMs: number;
+  minGraceMs: number;
+  walletTokenName?: string;
+  networkId?: 0 | 1;
+}
+
+export interface DerivedTreasuryScripts {
+  networkId: 0 | 1;
+  walletTokenName: string;
+  scripts: {
+    settings: PlutusScript;
+    wallet: PlutusScript;
+    vesting: PlutusScript;
+    periodLimit: PlutusScript;
+    streamGuard: PlutusScript;
+  };
+  hashes: {
+    settingsPolicy: string;
+    walletHash: string;
+    vestingHash: string;
+    periodLimitHash: string;
+    streamGuardHash: string;
+  };
+  addresses: {
+    settingsAddress: string;
+    walletAddress: string;
+    vestingAddress: string;
+  };
+  initialPeriodState: SpendingPeriodState;
+  initialWalletDatum: WalletDatum;
+}
+
+export interface TreasuryState extends DerivedTreasuryScripts {
+  admin: Credential;
+  locker: Credential;
+  walletConfig: WalletConfig;
+  intervalMs: number;
+  maxPeriodSpend: bigint;
+  maxRelease: bigint;
+  minDurationMs: number;
+  minGraceMs: number;
+  settingsUtxo: UTxO;
+  walletUtxo: UTxO;
+  walletDatum: WalletDatum;
+  periodState: SpendingPeriodState;
+}
+
+export interface VestingStreamRecord {
+  txHash: string;
+  vestingUtxo: UTxO;
+  datum: VestingDatum;
+}
+
+export interface ChainTip {
+  slot: number;
+  timeMs: number;
+}
+
+export interface ReleaseValidityWindow {
+  validFrom: number;
+  validUntil: number;
+  periodEnd: number;
+}
+
+export interface ProviderBundle {
+  provider: Provider & ISubmitter;
+  network: NetworkConfig;
+  confirmTimeoutMs?: number;
+  pollIntervalMs?: number;
+}
+
+export interface CreateTreasuryOptions extends ProviderBundle {
+  payer: TreasuryPayer;
+  adminWallet: Signer;
+  admin: Credential;
+  locker: Credential;
+  proposeAuth?: Credential;
+  applyAuth?: Credential;
+  applyDelayMs?: number;
+  members: string[];
+  threshold: number;
+  intervalMs: number;
+  maxPeriodSpend: bigint;
+  maxRelease: bigint;
+  minDurationMs: number;
+  minGraceMs: number;
+  walletTokenName?: string;
+  initialDepositLovelace?: bigint;
+  settingsMinLovelace?: bigint;
+  walletMinLovelace?: bigint;
+  networkId?: 0 | 1;
+  blueprint?: Blueprint | null;
+}
+
+export interface CreateTreasuryResult {
+  treasury: TreasuryState;
+  builtTxs: {
+    settingsLaunch: BuiltTx;
+    walletMint: BuiltTx;
+    deposit?: BuiltTx;
+  };
+}
+
+export interface DepositTreasuryOptions extends ProviderBundle {
+  payer: TreasuryPayer;
+  treasury: TreasuryState;
+  amountLovelace: bigint;
+}
+
+export interface ReleaseStreamPartsParams {
+  treasury: Pick<
+    TreasuryState,
+    | "networkId"
+    | "scripts"
+    | "hashes"
+    | "locker"
+    | "intervalMs"
+    | "maxPeriodSpend"
+    | "maxRelease"
+    | "minDurationMs"
+    | "minGraceMs"
+    | "settingsUtxo"
+    | "walletUtxo"
+    | "walletDatum"
+    | "periodState"
+  >;
+  beneficiary: Credential;
+  amountLovelace: bigint;
+  signerKeyHashes: string[];
+  validFrom: number;
+  validUntil: number;
+  periodEnd: number;
+  startTime?: number;
+  durationMs: number;
+  graceMs: number;
+  minVestingLovelace?: bigint;
+  /**
+   * When false, skips client-side policy guards so tests can construct
+   * violating transactions to verify on-chain rejection. Defaults to true.
+   */
+  enforcePolicyChecks?: boolean;
+}
+
+export interface ReleaseStreamOptions extends ProviderBundle {
+  payer: TreasuryPayer;
+  treasury: TreasuryState;
+  coSignerWallets: Signer[];
+  signerKeyHashes: string[];
+  beneficiary: Credential;
+  amountLovelace: bigint;
+  durationMs: number;
+  graceMs: number;
+  startTime?: number;
+  ttlMs?: number;
+  minRemainingInPeriodMs?: number;
+  enforcePolicyChecks?: boolean;
+}
+
+export interface ReleaseStreamResult {
+  treasury: TreasuryState;
+  stream: VestingStreamRecord;
+  txHash: string;
+  built: BuiltTx;
+  nextPeriodState: SpendingPeriodState;
+  nextWalletDatum: WalletDatum;
+}
+
+export interface ClaimStreamOptions extends ProviderBundle {
+  payer: TreasuryPayer;
+  beneficiaryWallet: Signer;
+  stream: VestingStreamRecord;
+  validFrom?: number;
+  authorizer?: ScriptAuthorizer;
+  minUtxoLovelace?: bigint;
+}
+
+export interface ClaimStreamResult {
+  txHash: string;
+  built: BuiltTx;
+  remainingStream: VestingStreamRecord | null;
+}
+
+export interface RecoverStreamOptions extends ProviderBundle {
+  payer: TreasuryPayer;
+  lockerWallet: Signer;
+  stream: VestingStreamRecord;
+  validFrom?: number;
+  waitForRecovery?: boolean;
+  waitTimeoutMs?: number;
+  authorizer?: ScriptAuthorizer;
+}
+
+export interface RecoverStreamResult {
+  txHash: string;
+  built: BuiltTx;
+}
+
+export function hasOuroGrantsBlueprint(): boolean {
+  return hasBundledBlueprint();
+}
+
+export function getStreamGuardCode(
+  blueprint: Blueprint | null = bundledBlueprint,
+): string {
+  if (!blueprint) {
+    throw new Error(
+      "Missing CIP-57 blueprint (blueprint/plutus.json). Run `just build` to generate it before building stream_guard scripts.",
+    );
+  }
+  return findValidator(blueprint, STREAM_GUARD_VALIDATOR_SUFFIX);
+}
+
+export function streamGuardParamsToData(params: StreamGuardParams): Data[] {
+  return [
+    credentialToData(params.wallet),
+    params.walletTokenName,
+    params.vestingHash,
+    credentialToData(params.locker),
+    params.maxRelease,
+    params.minDuration,
+    params.minGrace,
+  ];
+}
+
+export function streamGuardScript(
+  params: StreamGuardParams,
+  blueprint: Blueprint | null = bundledBlueprint,
+): PlutusScript {
+  if (
+    params.maxRelease <= 0n ||
+    params.minDuration <= 0 ||
+    params.minGrace <= 0
+  ) {
+    throw new Error(
+      "stream_guard parameters maxRelease, minDuration, and minGrace must all be positive",
+    );
+  }
+  return {
+    code: applyParamsToScript(
+      getStreamGuardCode(blueprint),
+      streamGuardParamsToData(params),
+      "Mesh",
+    ),
+    version: LANGUAGE_VERSION,
+  };
+}
+
+export function deriveTreasuryScripts(
+  params: TreasuryScriptParams,
+  blueprint: Blueprint | null = bundledBlueprint,
+): DerivedTreasuryScripts {
+  if (params.intervalMs <= 0) {
+    throw new Error("intervalMs must be positive");
+  }
+  if (
+    params.maxPeriodSpend < 0n ||
+    params.maxPeriodSpend > BigInt(Number.MAX_SAFE_INTEGER)
+  ) {
+    throw new Error("maxPeriodSpend must be a non-negative safe integer");
+  }
+  if (params.maxRelease <= 0n) {
+    throw new Error("maxRelease must be positive");
+  }
+  if (params.minDurationMs <= 0 || params.minGraceMs <= 0) {
+    throw new Error("minDurationMs and minGraceMs must be positive");
+  }
+
+  const networkId = params.networkId ?? 0;
+  const walletTokenName = params.walletTokenName ?? DEFAULT_WALLET_TOKEN_NAME;
+
+  const applyAuth = params.applyAuth ?? params.admin;
+  const proposeAuth = params.proposeAuth ?? applyAuth;
+  const applyDelay = params.applyDelayMs ?? DEFAULT_SETTINGS_APPLY_DELAY_MS;
+  if (applyDelay < 0) {
+    throw new Error("applyDelayMs must be non-negative");
+  }
+
+  const settings = settingsScript({
+    seedUtxo: params.settingsSeedUtxo,
+    proposeAuth,
+    applyAuth,
+    applyDelay,
+    settingsTokenName: SETTINGS_TOKEN_NAME,
+  });
+  const settingsPolicy = resolveScriptHash(settings.code, settings.version);
+  const settingsAddress = settingsScriptAddress(settings, networkId);
+
+  const wallet = smartWalletScript({
+    seedUtxo: params.walletSeedUtxo,
+    settingsPolicy,
+    settingsTokenName: SETTINGS_TOKEN_NAME,
+    walletTokenName,
+    admin: params.admin,
+  });
+  const walletHash = resolveScriptHash(wallet.code, wallet.version);
+  const walletCredential: Credential = { kind: "script", hash: walletHash };
+  const walletAddress = smartWalletScriptAddress(wallet, networkId);
+
+  const vesting = vestingScript();
+  const vestingHash = resolveScriptHash(vesting.code, vesting.version);
+  const vestingAddress = vestingScriptAddress(networkId);
+
+  const periodLimit = lovelaceSpendingPeriodLimitScript({
+    wallet: walletCredential,
+    walletTokenName,
+    interval: params.intervalMs,
+    maxSpend: Number(params.maxPeriodSpend),
+  });
+  const periodLimitHash = resolveScriptHash(
+    periodLimit.code,
+    periodLimit.version,
+  );
+
+  const streamGuard = streamGuardScript(
+    {
+      wallet: walletCredential,
+      walletTokenName,
+      vestingHash,
+      locker: params.locker,
+      maxRelease: params.maxRelease,
+      minDuration: params.minDurationMs,
+      minGrace: params.minGraceMs,
+    },
+    blueprint,
+  );
+  const streamGuardHash = resolveScriptHash(
+    streamGuard.code,
+    streamGuard.version,
+  );
+
+  const initialPeriodState: SpendingPeriodState = { period: 0, accSpend: 0 };
+  const initialWalletDatum: WalletDatum = {
+    spenders: [
+      {
+        scriptHash: periodLimitHash,
+        data: spendingPeriodStateToData(initialPeriodState),
+      },
+      {
+        scriptHash: streamGuardHash,
+        data: 0,
+      },
+    ],
+    depositors: [],
+  };
+
+  return {
+    networkId,
+    walletTokenName,
+    scripts: {
+      settings,
+      wallet,
+      vesting,
+      periodLimit,
+      streamGuard,
+    },
+    hashes: {
+      settingsPolicy,
+      walletHash,
+      vestingHash,
+      periodLimitHash,
+      streamGuardHash,
+    },
+    addresses: {
+      settingsAddress,
+      walletAddress,
+      vestingAddress,
+    },
+    initialPeriodState,
+    initialWalletDatum,
+  };
+}
+
+export function subtractLovelaceFromAssets(
+  amount: Asset[],
+  lovelace: bigint,
+): Asset[] {
+  if (lovelace < 0n) {
+    throw new Error("lovelace amount to subtract must be non-negative");
+  }
+  const adaEntry = amount.find((a) => a.unit === "lovelace");
+  const currentLovelace = BigInt(adaEntry?.quantity ?? "0");
+  if (currentLovelace < lovelace) {
+    throw new Error(
+      `Insufficient lovelace in wallet UTxO: have ${currentLovelace}, trying to spend ${lovelace}`,
+    );
+  }
+  const remaining = currentLovelace - lovelace;
+  return amount.map((a) =>
+    a.unit === "lovelace"
+      ? { unit: "lovelace", quantity: remaining.toString() }
+      : { ...a },
+  );
+}
+
+export function launchTreasurySettingsParts(p: {
+  settingsScript: PlutusScript;
+  seedUtxo: UTxO;
+  walletConfig: WalletConfig;
+  admin: Credential;
+  authorizer?: ScriptAuthorizer;
+  applyAuth?: Credential;
+  networkId?: 0 | 1;
+  minUtxoLovelace?: bigint;
+}): PartEntry[] {
+  const settingsDatum: SettingsDatum = {
+    current: walletConfigToData(p.walletConfig),
+    next: null,
+    nextApply: null,
+  };
+  return launchParts({
+    script: p.settingsScript,
+    seedUtxo: p.seedUtxo,
+    datum: settingsDatum,
+    authorizer: p.authorizer,
+    applyAuth: p.applyAuth ?? p.admin,
+    networkId: p.networkId ?? 0,
+    minUtxoLovelace: p.minUtxoLovelace ?? DEFAULT_SETTINGS_MIN_LOVELACE,
+  });
+}
+
+export function mintTreasuryWalletParts(p: {
+  walletScript: PlutusScript;
+  periodLimitScript: PlutusScript;
+  streamGuardScript: PlutusScript;
+  seedUtxo: UTxO;
+  initialDatum: WalletDatum;
+  admin: Credential;
+  authorizer?: ScriptAuthorizer;
+  walletTokenName?: string;
+  networkId?: 0 | 1;
+  initialWalletLovelace?: bigint;
+}): PartEntry[] {
+  const walletTokenName = p.walletTokenName ?? DEFAULT_WALLET_TOKEN_NAME;
+  const walletPolicy = resolveScriptHash(
+    p.walletScript.code,
+    p.walletScript.version,
+  );
+  const walletLovelace = p.initialWalletLovelace ?? DEFAULT_WALLET_MIN_LOVELACE;
+  const registerScripts = [p.periodLimitScript, p.streamGuardScript];
+
+  return [
+    authorizationParts(p.admin, p.authorizer),
+    registerScripts.map(registerWithdrawalScript),
+    mint.plutus({
+      script: p.walletScript,
+      redeemer: { data: (tx) => walletMintRedeemer(tx.output("wallet")) },
+      assets: { [walletTokenName]: 1n },
+    }),
+    spend.pubKey({ utxo: p.seedUtxo }),
+    output({
+      label: "wallet",
+      address: smartWalletScriptAddress(p.walletScript, p.networkId ?? 0),
+      value: {
+        lovelace: walletLovelace,
+        [walletPolicy + walletTokenName]: 1n,
+      },
+      datum: { type: "inline", data: walletDatumToData(p.initialDatum) },
+    }),
+  ];
+}
+
+export function depositTreasuryParts(p: {
+  walletScript: PlutusScript;
+  walletUtxo: UTxO;
+  currentDatum: WalletDatum;
+  depositLovelace: bigint;
+}): PartEntry[] {
+  if (p.depositLovelace <= 0n) {
+    throw new Error("depositLovelace must be positive");
+  }
+  return walletDepositParts({
+    script: p.walletScript,
+    walletUtxo: p.walletUtxo,
+    datum: p.currentDatum,
+    deposit: [{ unit: "lovelace", quantity: p.depositLovelace.toString() }],
+  });
+}
+
+export function computeNextPeriodState(
+  current: SpendingPeriodState,
+  periodEnd: number,
+  spendLovelace: bigint,
+): SpendingPeriodState {
+  const spendNum = Number(spendLovelace);
+  return {
+    period: periodEnd,
+    accSpend:
+      current.period === periodEnd ? current.accSpend + spendNum : spendNum,
+  };
+}
+
+export function releaseStreamParts(p: ReleaseStreamPartsParams): {
+  parts: PartEntry[];
+  vestingDatum: VestingDatum;
+  nextPeriodState: SpendingPeriodState;
+  nextWalletDatum: WalletDatum;
+} {
+  const enforce = p.enforcePolicyChecks ?? true;
+  if (p.amountLovelace <= 0n) {
+    throw new Error("amountLovelace must be positive");
+  }
+  if (enforce && p.amountLovelace > p.treasury.maxRelease) {
+    throw new Error(
+      `Release amount ${p.amountLovelace} exceeds maxRelease ${p.treasury.maxRelease}`,
+    );
+  }
+  if (enforce && p.durationMs < p.treasury.minDurationMs) {
+    throw new Error(
+      `Stream duration ${p.durationMs}ms is below minDuration ${p.treasury.minDurationMs}ms`,
+    );
+  }
+  if (enforce && p.graceMs < p.treasury.minGraceMs) {
+    throw new Error(
+      `Recovery grace ${p.graceMs}ms is below minGrace ${p.treasury.minGraceMs}ms`,
+    );
+  }
+
+  const startTime = p.startTime ?? p.validUntil;
+  if (enforce && startTime < p.validUntil) {
+    throw new Error(
+      `Stream startTime (${startTime}) must be >= validity upper bound (${p.validUntil})`,
+    );
+  }
+  const endTime = startTime + p.durationMs;
+  const recoveryTime = endTime + p.graceMs;
+
+  const hasPeriodLimit = p.treasury.walletDatum.spenders.some(
+    (s) => s.scriptHash === p.treasury.hashes.periodLimitHash,
+  );
+  const hasStreamGuard = p.treasury.walletDatum.spenders.some(
+    (s) => s.scriptHash === p.treasury.hashes.streamGuardHash,
+  );
+  if (!hasPeriodLimit || !hasStreamGuard) {
+    throw new Error(
+      "Wallet datum must register both lovelace_spending_period_limit and stream_guard",
+    );
+  }
+
+  const nextPeriodState = computeNextPeriodState(
+    p.treasury.periodState,
+    p.periodEnd,
+    p.amountLovelace,
+  );
+  if (enforce && BigInt(nextPeriodState.accSpend) > p.treasury.maxPeriodSpend) {
+    throw new Error(
+      `Cumulative period spend ${nextPeriodState.accSpend} would exceed maxPeriodSpend ${p.treasury.maxPeriodSpend}`,
+    );
+  }
+
+  const nextWalletDatum: WalletDatum = {
+    spenders: p.treasury.walletDatum.spenders.map((entry) =>
+      entry.scriptHash === p.treasury.hashes.periodLimitHash
+        ? {
+            scriptHash: entry.scriptHash,
+            data: spendingPeriodStateToData(nextPeriodState),
+          }
+        : entry,
+    ),
+    depositors: p.treasury.walletDatum.depositors,
+  };
+
+  const vestingDatum: VestingDatum = {
+    beneficiary: p.beneficiary,
+    locker: p.treasury.locker,
+    vesting: [{ policyId: "", assetName: "", total: p.amountLovelace }],
+    startTime,
+    endTime,
+    recoveryTime,
+  };
+
+  const parts: PartEntry[] = [
+    p.signerKeyHashes.map((keyHash) => guard.pubKey({ keyHash })),
+    [p.treasury.scripts.periodLimit, p.treasury.scripts.streamGuard].map(
+      invokeWithdrawalScript,
+    ),
+    validity({ from: p.validFrom, until: p.validUntil }),
+    spend.plutus({
+      utxo: p.treasury.walletUtxo,
+      script: p.treasury.scripts.wallet,
+      redeemer: { data: walletSpendRedeemer() },
+    }),
+    referenceInput({ utxo: p.treasury.settingsUtxo }),
+    lockParts({
+      datum: vestingDatum,
+      lockAssets: [{ unit: "lovelace", quantity: p.amountLovelace.toString() }],
+      networkId: p.treasury.networkId,
+      minUtxoLovelace: p.minVestingLovelace ?? DEFAULT_VESTING_MIN_LOVELACE,
+    }),
+    output({
+      label: "wallet",
+      address: p.treasury.walletUtxo.output.address,
+      value: subtractLovelaceFromAssets(
+        p.treasury.walletUtxo.output.amount,
+        p.amountLovelace,
+      ),
+      datum: { type: "inline", data: walletDatumToData(nextWalletDatum) },
+    }),
+  ];
+
+  return { parts, vestingDatum, nextPeriodState, nextWalletDatum };
+}
+
+export function claimStreamParts(p: {
+  vestingUtxo: UTxO;
+  datum: VestingDatum;
+  validFrom: number;
+  authorizer?: ScriptAuthorizer;
+  minUtxoLovelace?: bigint;
+}): PartEntry[] {
+  return claimParts({
+    vestingUtxo: p.vestingUtxo,
+    datum: p.datum,
+    validFrom: p.validFrom,
+    authorizer: p.authorizer,
+    minUtxoLovelace: p.minUtxoLovelace ?? DEFAULT_VESTING_MIN_LOVELACE,
+  });
+}
+
+export function recoverStreamParts(p: {
+  vestingUtxo: UTxO;
+  datum: VestingDatum;
+  validFrom: number;
+  authorizer?: ScriptAuthorizer;
+}): PartEntry[] {
+  if (p.validFrom <= p.datum.recoveryTime) {
+    throw new Error(
+      `Cannot recover at or before recoveryTime: validFrom (${p.validFrom}) must be > recoveryTime (${p.datum.recoveryTime})`,
+    );
+  }
+  return cancelParts({
+    vestingUtxo: p.vestingUtxo,
+    datum: p.datum,
+    validFrom: p.validFrom,
+    authorizer: p.authorizer,
+  });
+}
+
+export async function getChainTip(
+  provider: IFetcher,
+  txBuilder?: Pick<TxBuilder, "slotAt" | "timeAt">,
+): Promise<ChainTip> {
+  const block =
+    typeof provider.fetchLatestBlock === "function"
+      ? await provider.fetchLatestBlock()
+      : ((await provider.get("blocks/latest")) as {
+          slot?: string | number;
+          time?: number;
+        });
+  const slot = Number(block.slot ?? 0);
+  const timeMs =
+    txBuilder && Number.isFinite(slot) && slot >= 0
+      ? txBuilder.timeAt(slot)
+      : Number(block.time ?? 0) * 1000;
+  return { slot, timeMs };
+}
+
+export async function waitForChainTimeMs(
+  provider: IFetcher,
+  targetTimeMs: number,
+  txBuilder?: Pick<TxBuilder, "slotAt" | "timeAt">,
+  options: { timeoutMs?: number; pollIntervalMs?: number } = {},
+): Promise<ChainTip> {
+  const timeoutMs = options.timeoutMs ?? 120_000;
+  const pollIntervalMs = options.pollIntervalMs ?? 1_000;
+  const deadline = Date.now() + timeoutMs;
+
+  while (Date.now() < deadline) {
+    const tip = await getChainTip(provider, txBuilder);
+    if (tip.timeMs >= targetTimeMs) {
+      return tip;
+    }
+    await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+  }
+
+  throw new Error(
+    `Chain tip did not reach ${targetTimeMs}ms within ${timeoutMs}ms`,
+  );
+}
+
+export async function waitForTxConfirmation(
+  provider: IFetcher,
+  txHash: string,
+  options: { timeoutMs?: number; pollIntervalMs?: number } = {},
+): Promise<UTxO[]> {
+  const timeoutMs = options.timeoutMs ?? 90_000;
+  const pollIntervalMs = options.pollIntervalMs ?? 1_000;
+  const deadline = Date.now() + timeoutMs;
+
+  while (Date.now() < deadline) {
+    try {
+      const outputs = await provider.fetchUTxOs(txHash);
+      if (outputs.length > 0) return outputs;
+    } catch {
+      // Not indexed yet.
+    }
+    await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+  }
+
+  throw new Error(
+    `Transaction ${txHash} was not confirmed within ${timeoutMs}ms`,
+  );
+}
+
+export function computeReleaseValidityWindow(
+  txBuilder: Pick<TxBuilder, "slotAt" | "timeAt">,
+  tipTimeMs: number,
+  intervalMs: number,
+  ttlMs = DEFAULT_RELEASE_TTL_MS,
+): ReleaseValidityWindow {
+  if (intervalMs <= 0 || ttlMs <= 0) {
+    throw new Error("intervalMs and ttlMs must be positive");
+  }
+  const validFrom = slotStart(txBuilder, tipTimeMs);
+  const periodEnd = (Math.floor(validFrom / intervalMs) + 1) * intervalMs;
+  const periodLastSlotStart = txBuilder.timeAt(
+    txBuilder.slotAt(periodEnd, "down"),
+  );
+  const validUntil = txBuilder.timeAt(
+    txBuilder.slotAt(Math.min(validFrom + ttlMs, periodLastSlotStart), "down"),
+  );
+  if (validUntil <= validFrom) {
+    throw new Error(
+      `Current spending period ending at ${periodEnd} has insufficient remaining time from ${validFrom}`,
+    );
+  }
+  return { validFrom, validUntil, periodEnd };
+}
+
+export function earliestRecoverySlotStart(
+  txBuilder: Pick<TxBuilder, "slotAt" | "timeAt">,
+  recoveryTimeMs: number,
+): number {
+  const slot = txBuilder.slotAt(recoveryTimeMs, "down");
+  const startMs = txBuilder.timeAt(slot);
+  return startMs > recoveryTimeMs ? startMs : txBuilder.timeAt(slot + 1);
+}
+
+export function computeRecoveryValidFrom(
+  txBuilder: Pick<TxBuilder, "slotAt" | "timeAt">,
+  tipTimeMs: number,
+  recoveryTimeMs: number,
+): number {
+  const validFrom = slotStart(txBuilder, tipTimeMs);
+  if (validFrom <= recoveryTimeMs) {
+    throw new Error(
+      `Chain time (${validFrom}) has not passed recoveryTime (${recoveryTimeMs})`,
+    );
+  }
+  return validFrom;
+}
+
+function dedupeSigners(signers: Signer[]): Signer[] {
+  return Array.from(new Set(signers));
+}
+
+function createTxBuilder(bundle: ProviderBundle): TxBuilder {
+  return new TxBuilder({
+    provider: bundle.provider,
+    network: bundle.network,
+  });
+}
+
+function pickLargestUtxo(utxos: UTxO[]): UTxO {
+  if (utxos.length === 0) {
+    throw new Error("Expected at least one UTxO");
+  }
+  return [...utxos].sort((a, b) => {
+    const la = BigInt(
+      a.output.amount.find((x) => x.unit === "lovelace")?.quantity ?? "0",
+    );
+    const lb = BigInt(
+      b.output.amount.find((x) => x.unit === "lovelace")?.quantity ?? "0",
+    );
+    return lb > la ? 1 : lb < la ? -1 : 0;
+  })[0];
+}
+
+function isMeshUtxo(value: unknown): value is UTxO {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "input" in value &&
+    "output" in value
+  );
+}
+
+async function resolvePayerUtxos(
+  payer: TreasuryPayer,
+  provider: IFetcher,
+): Promise<UTxO[]> {
+  if (typeof payer.getUtxos === "function") {
+    const raw = await payer.getUtxos();
+    const parsed = raw.filter(isMeshUtxo);
+    if (parsed.length > 0) return parsed;
+  }
+  const address = await payer.getChangeAddress();
+  return provider.fetchAddressUTxOs(address);
+}
+
+export async function createTreasury(
+  opts: CreateTreasuryOptions,
+): Promise<CreateTreasuryResult> {
+  const txBuilder = createTxBuilder(opts);
+  const pollOpts = {
+    timeoutMs: opts.confirmTimeoutMs,
+    pollIntervalMs: opts.pollIntervalMs,
+  };
+
+  const initialUtxos = await resolvePayerUtxos(opts.payer, opts.provider);
+  const settingsSeedUtxo = pickLargestUtxo(initialUtxos);
+  const placeholderWalletSeed =
+    initialUtxos.find(
+      (u) =>
+        u.input.txHash !== settingsSeedUtxo.input.txHash ||
+        u.input.outputIndex !== settingsSeedUtxo.input.outputIndex,
+    ) ?? settingsSeedUtxo;
+
+  const tempDerived = deriveTreasuryScripts(
+    {
+      settingsSeedUtxo: settingsSeedUtxo.input,
+      walletSeedUtxo: placeholderWalletSeed.input,
+      admin: opts.admin,
+      locker: opts.locker,
+      proposeAuth: opts.proposeAuth,
+      applyAuth: opts.applyAuth,
+      applyDelayMs: opts.applyDelayMs,
+      intervalMs: opts.intervalMs,
+      maxPeriodSpend: opts.maxPeriodSpend,
+      maxRelease: opts.maxRelease,
+      minDurationMs: opts.minDurationMs,
+      minGraceMs: opts.minGraceMs,
+      walletTokenName: opts.walletTokenName,
+      networkId: opts.networkId,
+    },
+    opts.blueprint,
+  );
+
+  const walletConfig: WalletConfig = {
+    members: opts.members,
+    threshold: opts.threshold,
+  };
+
+  const settingsLaunchBuilt = await txBuilder.build(
+    launchTreasurySettingsParts({
+      settingsScript: tempDerived.scripts.settings,
+      seedUtxo: settingsSeedUtxo,
+      walletConfig,
+      admin: opts.admin,
+      applyAuth: opts.applyAuth ?? opts.admin,
+      networkId: tempDerived.networkId,
+      minUtxoLovelace: opts.settingsMinLovelace,
+    }),
+    { payer: opts.payer },
+  );
+  await settingsLaunchBuilt.sign({ signers: [opts.payer], partial: false });
+  await settingsLaunchBuilt.submit();
+  const settingsOutputs = await waitForTxConfirmation(
+    opts.provider,
+    settingsLaunchBuilt.txHash,
+    pollOpts,
+  );
+  const settingsUtxo = settingsOutputs.find(
+    (u) => u.output.address === tempDerived.addresses.settingsAddress,
+  );
+  if (!settingsUtxo) {
+    throw new Error("Settings UTxO not found in confirmed launch outputs");
+  }
+
+  const postLaunchUtxos = (await resolvePayerUtxos(opts.payer, opts.provider)).filter(
+    (u) =>
+      u.input.txHash !== settingsSeedUtxo.input.txHash ||
+      u.input.outputIndex !== settingsSeedUtxo.input.outputIndex,
+  );
+  const walletSeedUtxo = pickLargestUtxo(postLaunchUtxos);
+  const derived = deriveTreasuryScripts(
+    {
+      settingsSeedUtxo: settingsSeedUtxo.input,
+      walletSeedUtxo: walletSeedUtxo.input,
+      admin: opts.admin,
+      locker: opts.locker,
+      proposeAuth: opts.proposeAuth,
+      applyAuth: opts.applyAuth,
+      applyDelayMs: opts.applyDelayMs,
+      intervalMs: opts.intervalMs,
+      maxPeriodSpend: opts.maxPeriodSpend,
+      maxRelease: opts.maxRelease,
+      minDurationMs: opts.minDurationMs,
+      minGraceMs: opts.minGraceMs,
+      walletTokenName: opts.walletTokenName,
+      networkId: opts.networkId,
+    },
+    opts.blueprint,
+  );
+
+  const walletMintBuilt = await txBuilder.build(
+    mintTreasuryWalletParts({
+      walletScript: derived.scripts.wallet,
+      periodLimitScript: derived.scripts.periodLimit,
+      streamGuardScript: derived.scripts.streamGuard,
+      seedUtxo: walletSeedUtxo,
+      initialDatum: derived.initialWalletDatum,
+      admin: opts.admin,
+      walletTokenName: derived.walletTokenName,
+      networkId: derived.networkId,
+      initialWalletLovelace: opts.walletMinLovelace,
+    }),
+    { payer: opts.payer },
+  );
+  await walletMintBuilt.sign({
+    signers: dedupeSigners([opts.payer, opts.adminWallet]),
+    partial: false,
+  });
+  await walletMintBuilt.submit();
+  const mintOutputs = await waitForTxConfirmation(
+    opts.provider,
+    walletMintBuilt.txHash,
+    pollOpts,
+  );
+  const mintedWalletUtxo = mintOutputs.find(
+    (u) => u.output.address === derived.addresses.walletAddress,
+  );
+  if (!mintedWalletUtxo) {
+    throw new Error("Smart wallet UTxO not found in confirmed mint outputs");
+  }
+
+  let treasury: TreasuryState = {
+    ...derived,
+    admin: opts.admin,
+    locker: opts.locker,
+    walletConfig,
+    intervalMs: opts.intervalMs,
+    maxPeriodSpend: opts.maxPeriodSpend,
+    maxRelease: opts.maxRelease,
+    minDurationMs: opts.minDurationMs,
+    minGraceMs: opts.minGraceMs,
+    settingsUtxo,
+    walletUtxo: mintedWalletUtxo,
+    walletDatum: derived.initialWalletDatum,
+    periodState: derived.initialPeriodState,
+  };
+
+  let depositBuilt: BuiltTx | undefined;
+  if (opts.initialDepositLovelace && opts.initialDepositLovelace > 0n) {
+    const depositRes = await depositToTreasury({
+      provider: opts.provider,
+      network: opts.network,
+      confirmTimeoutMs: opts.confirmTimeoutMs,
+      pollIntervalMs: opts.pollIntervalMs,
+      payer: opts.payer,
+      treasury,
+      amountLovelace: opts.initialDepositLovelace,
+    });
+    treasury = depositRes.treasury;
+    depositBuilt = depositRes.built;
+  }
+
+  return {
+    treasury,
+    builtTxs: {
+      settingsLaunch: settingsLaunchBuilt,
+      walletMint: walletMintBuilt,
+      deposit: depositBuilt,
+    },
+  };
+}
+
+export async function depositToTreasury(
+  opts: DepositTreasuryOptions,
+): Promise<{ treasury: TreasuryState; txHash: string; built: BuiltTx }> {
+  const txBuilder = createTxBuilder(opts);
+  const pollOpts = {
+    timeoutMs: opts.confirmTimeoutMs,
+    pollIntervalMs: opts.pollIntervalMs,
+  };
+
+  const built = await txBuilder.build(
+    depositTreasuryParts({
+      walletScript: opts.treasury.scripts.wallet,
+      walletUtxo: opts.treasury.walletUtxo,
+      currentDatum: opts.treasury.walletDatum,
+      depositLovelace: opts.amountLovelace,
+    }),
+    { payer: opts.payer },
+  );
+  await built.sign({ signers: [opts.payer], partial: false });
+  await built.submit();
+
+  const outputs = await waitForTxConfirmation(
+    opts.provider,
+    built.txHash,
+    pollOpts,
+  );
+  const nextWalletUtxo = outputs.find(
+    (u) => u.output.address === opts.treasury.addresses.walletAddress,
+  );
+  if (!nextWalletUtxo) {
+    throw new Error("Updated smart wallet UTxO not found after deposit");
+  }
+
+  return {
+    treasury: {
+      ...opts.treasury,
+      walletUtxo: nextWalletUtxo,
+    },
+    txHash: built.txHash,
+    built,
+  };
+}
+
+export async function releaseStream(
+  opts: ReleaseStreamOptions,
+): Promise<ReleaseStreamResult> {
+  const txBuilder = createTxBuilder(opts);
+  const pollOpts = {
+    timeoutMs: opts.confirmTimeoutMs,
+    pollIntervalMs: opts.pollIntervalMs,
+  };
+  const ttlMs = opts.ttlMs ?? DEFAULT_RELEASE_TTL_MS;
+  const minRemaining =
+    opts.minRemainingInPeriodMs ??
+    Math.min(5_000, Math.floor(opts.treasury.intervalMs / 4));
+
+  let tip = await getChainTip(opts.provider, txBuilder);
+  const candidateFrom = slotStart(txBuilder, tip.timeMs);
+  const candidatePeriodEnd =
+    (Math.floor(candidateFrom / opts.treasury.intervalMs) + 1) *
+    opts.treasury.intervalMs;
+  if (candidatePeriodEnd - candidateFrom < minRemaining) {
+    tip = await waitForChainTimeMs(
+      opts.provider,
+      candidatePeriodEnd,
+      txBuilder,
+      pollOpts,
+    );
+  }
+
+  const { validFrom, validUntil, periodEnd } = computeReleaseValidityWindow(
+    txBuilder,
+    tip.timeMs,
+    opts.treasury.intervalMs,
+    ttlMs,
+  );
+
+  const { parts, vestingDatum, nextPeriodState, nextWalletDatum } =
+    releaseStreamParts({
+      treasury: opts.treasury,
+      beneficiary: opts.beneficiary,
+      amountLovelace: opts.amountLovelace,
+      signerKeyHashes: opts.signerKeyHashes,
+      validFrom,
+      validUntil,
+      periodEnd,
+      startTime: opts.startTime,
+      durationMs: opts.durationMs,
+      graceMs: opts.graceMs,
+      enforcePolicyChecks: opts.enforcePolicyChecks,
+    });
+
+  const built = await txBuilder.build(parts, { payer: opts.payer });
+  await built.sign({
+    signers: dedupeSigners([opts.payer, ...opts.coSignerWallets]),
+    partial: false,
+  });
+  await built.submit();
+
+  const outputs = await waitForTxConfirmation(
+    opts.provider,
+    built.txHash,
+    pollOpts,
+  );
+  const nextWalletUtxo = outputs.find(
+    (u) => u.output.address === opts.treasury.addresses.walletAddress,
+  );
+  if (!nextWalletUtxo) {
+    throw new Error("Wallet continuation UTxO not found after release");
+  }
+  const vestingUtxo = outputs.find(
+    (u) => u.output.address === opts.treasury.addresses.vestingAddress,
+  );
+  if (!vestingUtxo) {
+    throw new Error("Linear vesting UTxO not found after release");
+  }
+
+  return {
+    treasury: {
+      ...opts.treasury,
+      walletUtxo: nextWalletUtxo,
+      walletDatum: nextWalletDatum,
+      periodState: nextPeriodState,
+    },
+    stream: {
+      txHash: built.txHash,
+      vestingUtxo,
+      datum: vestingDatum,
+    },
+    txHash: built.txHash,
+    built,
+    nextPeriodState,
+    nextWalletDatum,
+  };
+}
+
+export async function claimStream(
+  opts: ClaimStreamOptions,
+): Promise<ClaimStreamResult> {
+  const txBuilder = createTxBuilder(opts);
+  const pollOpts = {
+    timeoutMs: opts.confirmTimeoutMs,
+    pollIntervalMs: opts.pollIntervalMs,
+  };
+  const tip = await getChainTip(opts.provider, txBuilder);
+  const validFrom = slotStart(txBuilder, opts.validFrom ?? tip.timeMs);
+
+  const built = await txBuilder.build(
+    claimStreamParts({
+      vestingUtxo: opts.stream.vestingUtxo,
+      datum: opts.stream.datum,
+      validFrom,
+      authorizer: opts.authorizer,
+      minUtxoLovelace: opts.minUtxoLovelace,
+    }),
+    { payer: opts.payer },
+  );
+  await built.sign({
+    signers: dedupeSigners([opts.payer, opts.beneficiaryWallet]),
+    partial: false,
+  });
+  await built.submit();
+
+  const outputs = await waitForTxConfirmation(
+    opts.provider,
+    built.txHash,
+    pollOpts,
+  );
+  const remainingUtxo = outputs.find(
+    (u) => u.output.address === opts.stream.vestingUtxo.output.address,
+  );
+
+  return {
+    txHash: built.txHash,
+    built,
+    remainingStream: remainingUtxo
+      ? {
+          txHash: built.txHash,
+          vestingUtxo: remainingUtxo,
+          datum: opts.stream.datum,
+        }
+      : null,
+  };
+}
+
+export async function recoverStream(
+  opts: RecoverStreamOptions,
+): Promise<RecoverStreamResult> {
+  const txBuilder = createTxBuilder(opts);
+  const pollOpts = {
+    timeoutMs: opts.confirmTimeoutMs,
+    pollIntervalMs: opts.pollIntervalMs,
+  };
+
+  let tip = await getChainTip(opts.provider, txBuilder);
+  const minValidMs = earliestRecoverySlotStart(
+    txBuilder,
+    opts.stream.datum.recoveryTime,
+  );
+  if (
+    opts.waitForRecovery &&
+    opts.validFrom === undefined &&
+    tip.timeMs < minValidMs
+  ) {
+    tip = await waitForChainTimeMs(opts.provider, minValidMs, txBuilder, {
+      timeoutMs: opts.waitTimeoutMs ?? 120_000,
+      pollIntervalMs: opts.pollIntervalMs,
+    });
+  }
+
+  const validFrom = computeRecoveryValidFrom(
+    txBuilder,
+    opts.validFrom ?? tip.timeMs,
+    opts.stream.datum.recoveryTime,
+  );
+
+  const built = await txBuilder.build(
+    recoverStreamParts({
+      vestingUtxo: opts.stream.vestingUtxo,
+      datum: opts.stream.datum,
+      validFrom,
+      authorizer: opts.authorizer,
+    }),
+    { payer: opts.payer },
+  );
+  await built.sign({
+    signers: dedupeSigners([opts.payer, opts.lockerWallet]),
+    partial: false,
+  });
+  await built.submit();
+
+  await waitForTxConfirmation(opts.provider, built.txHash, pollOpts);
+
+  return {
+    txHash: built.txHash,
+    built,
+  };
+}

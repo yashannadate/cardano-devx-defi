@@ -1,0 +1,267 @@
+import { type Credential, slotStart } from "@contracts-library/meshjs";
+import {
+  pubKeyAddress,
+  serializeAddressObj,
+  TxBuilder,
+  type UTxO,
+} from "@meshsdk/core";
+import { describe, expect, it } from "vitest";
+
+import {
+  claimStreamParts,
+  computeRecoveryValidFrom,
+  computeReleaseValidityWindow,
+  DEFAULT_WALLET_TOKEN_NAME,
+  deriveTreasuryScripts,
+  earliestRecoverySlotStart,
+  getStreamGuardCode,
+  hasOuroGrantsBlueprint,
+  launchTreasurySettingsParts,
+  mintTreasuryWalletParts,
+  recoverStreamParts,
+  releaseStreamParts,
+  streamGuardScript,
+} from "./ourogrants.js";
+
+const bundled = hasOuroGrantsBlueprint();
+
+const HASH_A = "11111111111111111111111111111111111111111111111111111111";
+const HASH_B = "22222222222222222222222222222222222222222222222222222222";
+const HASH_C = "33333333333333333333333333333333333333333333333333333333";
+
+const ADMIN_CRED: Credential = { kind: "key", hash: HASH_A };
+const LOCKER_CRED: Credential = { kind: "key", hash: HASH_B };
+const BENEFICIARY_CRED: Credential = { kind: "key", hash: HASH_C };
+
+const TEST_ADDR = serializeAddressObj(pubKeyAddress(HASH_A), 0);
+
+const SEED_A: UTxO = {
+  input: { txHash: "a".repeat(64), outputIndex: 0 },
+  output: {
+    address: TEST_ADDR,
+    amount: [{ unit: "lovelace", quantity: "50000000" }],
+  },
+};
+
+const SEED_B: UTxO = {
+  input: { txHash: "b".repeat(64), outputIndex: 1 },
+  output: {
+    address: TEST_ADDR,
+    amount: [{ unit: "lovelace", quantity: "50000000" }],
+  },
+};
+
+describe("OuroGrants off-chain unit tests", () => {
+  it("degrades gracefully when the blueprint is missing", () => {
+    expect(() => getStreamGuardCode(null)).toThrow(/plutus\.json/);
+  });
+
+  it("computes release validity windows strictly inside one spending period", () => {
+    const txBuilder = new TxBuilder({ network: "preprod" });
+    const intervalMs = 60_000;
+    const tipMs = 1_700_000_010_500;
+    const window = computeReleaseValidityWindow(
+      txBuilder,
+      tipMs,
+      intervalMs,
+      20_000,
+    );
+
+    expect(window.validFrom).toBe(slotStart(txBuilder, tipMs));
+    expect(window.validUntil).toBeGreaterThan(window.validFrom);
+    expect(window.validUntil).toBeLessThanOrEqual(window.periodEnd);
+
+    // Near end of period: validUntil clamps to <= periodEnd.
+    const nearBoundaryMs = window.periodEnd - 5_000;
+    const clamped = computeReleaseValidityWindow(
+      txBuilder,
+      nearBoundaryMs,
+      intervalMs,
+      20_000,
+    );
+    expect(clamped.validFrom).toBe(slotStart(txBuilder, nearBoundaryMs));
+    expect(clamped.validUntil).toBeLessThanOrEqual(clamped.periodEnd);
+    expect(clamped.validUntil).toBeGreaterThan(clamped.validFrom);
+  });
+
+  it("enforces strict > recoveryTime for recover validity lower bound", () => {
+    const txBuilder = new TxBuilder({ network: "preprod" });
+    const recoveryTime = 1_700_000_020_000;
+    const earliest = earliestRecoverySlotStart(txBuilder, recoveryTime);
+    expect(earliest).toBeGreaterThan(recoveryTime);
+    expect(
+      computeRecoveryValidFrom(txBuilder, earliest, recoveryTime),
+    ).toBeGreaterThan(recoveryTime);
+    expect(() =>
+      computeRecoveryValidFrom(txBuilder, recoveryTime, recoveryTime),
+    ).toThrow(/has not passed recoveryTime/);
+  });
+
+  it.runIf(bundled)(
+    "derives parameterized stream_guard + period limit treasury scripts and parts",
+    () => {
+      expect(() =>
+        streamGuardScript({
+          wallet: { kind: "script", hash: HASH_A },
+          walletTokenName: DEFAULT_WALLET_TOKEN_NAME,
+          vestingHash: HASH_B,
+          locker: LOCKER_CRED,
+          maxRelease: 0n,
+          minDuration: 6_000,
+          minGrace: 4_000,
+        }),
+      ).toThrow(/positive/);
+
+      const derived = deriveTreasuryScripts({
+        settingsSeedUtxo: SEED_A.input,
+        walletSeedUtxo: SEED_B.input,
+        admin: ADMIN_CRED,
+        locker: LOCKER_CRED,
+        intervalMs: 120_000,
+        maxPeriodSpend: 15_000_000n,
+        maxRelease: 10_000_000n,
+        minDurationMs: 10_000,
+        minGraceMs: 5_000,
+        networkId: 0,
+      });
+
+      expect(derived.hashes.settingsPolicy).toMatch(/^[0-9a-f]{56}$/);
+      expect(derived.hashes.walletHash).toMatch(/^[0-9a-f]{56}$/);
+      expect(derived.hashes.periodLimitHash).toMatch(/^[0-9a-f]{56}$/);
+      expect(derived.hashes.streamGuardHash).toMatch(/^[0-9a-f]{56}$/);
+      expect(derived.addresses.walletAddress.startsWith("addr_test")).toBe(
+        true,
+      );
+      expect(derived.initialWalletDatum.spenders.map((s) => s.scriptHash)).toEqual([
+        derived.hashes.periodLimitHash,
+        derived.hashes.streamGuardHash,
+      ]);
+
+      const settingsParts = launchTreasurySettingsParts({
+        settingsScript: derived.scripts.settings,
+        seedUtxo: SEED_A,
+        walletConfig: { members: [HASH_A, HASH_B, HASH_C], threshold: 2 },
+        admin: ADMIN_CRED,
+      });
+      expect(settingsParts.length).toBeGreaterThan(0);
+
+      const mintParts = mintTreasuryWalletParts({
+        walletScript: derived.scripts.wallet,
+        periodLimitScript: derived.scripts.periodLimit,
+        streamGuardScript: derived.scripts.streamGuard,
+        seedUtxo: SEED_B,
+        initialDatum: derived.initialWalletDatum,
+        admin: ADMIN_CRED,
+      });
+      expect(mintParts.length).toBeGreaterThan(0);
+
+      const settingsUtxo: UTxO = {
+        input: { txHash: "c".repeat(64), outputIndex: 0 },
+        output: {
+          address: derived.addresses.settingsAddress,
+          amount: [{ unit: "lovelace", quantity: "2000000" }],
+        },
+      };
+      const walletUtxo: UTxO = {
+        input: { txHash: "d".repeat(64), outputIndex: 0 },
+        output: {
+          address: derived.addresses.walletAddress,
+          amount: [
+            { unit: "lovelace", quantity: "30000000" },
+            {
+              unit: derived.hashes.walletHash + derived.walletTokenName,
+              quantity: "1",
+            },
+          ],
+        },
+      };
+
+      const txBuilder = new TxBuilder({ network: "preprod" });
+      const { validFrom, validUntil, periodEnd } = computeReleaseValidityWindow(
+        txBuilder,
+        1_700_000_010_000,
+        120_000,
+      );
+
+      const treasurySlice = {
+        networkId: derived.networkId,
+        scripts: derived.scripts,
+        hashes: derived.hashes,
+        locker: LOCKER_CRED,
+        intervalMs: 120_000,
+        maxPeriodSpend: 15_000_000n,
+        maxRelease: 10_000_000n,
+        minDurationMs: 10_000,
+        minGraceMs: 5_000,
+        settingsUtxo,
+        walletUtxo,
+        walletDatum: derived.initialWalletDatum,
+        periodState: derived.initialPeriodState,
+      };
+
+      const release = releaseStreamParts({
+        treasury: treasurySlice,
+        beneficiary: BENEFICIARY_CRED,
+        amountLovelace: 8_000_000n,
+        signerKeyHashes: [HASH_A, HASH_B],
+        validFrom,
+        validUntil,
+        periodEnd,
+        durationMs: 12_000,
+        graceMs: 6_000,
+      });
+
+      expect(release.vestingDatum.startTime).toBeGreaterThanOrEqual(validUntil);
+      expect(release.nextPeriodState).toEqual({
+        period: periodEnd,
+        accSpend: 8_000_000,
+      });
+
+      expect(() =>
+        releaseStreamParts({
+          treasury: treasurySlice,
+          beneficiary: BENEFICIARY_CRED,
+          amountLovelace: 11_000_000n,
+          signerKeyHashes: [HASH_A, HASH_B],
+          validFrom,
+          validUntil,
+          periodEnd,
+          durationMs: 12_000,
+          graceMs: 6_000,
+        }),
+      ).toThrow(/exceeds maxRelease/);
+
+      const vestingUtxo: UTxO = {
+        input: { txHash: "e".repeat(64), outputIndex: 0 },
+        output: {
+          address: derived.addresses.vestingAddress,
+          amount: [{ unit: "lovelace", quantity: "8000000" }],
+        },
+      };
+
+      expect(
+        claimStreamParts({
+          vestingUtxo,
+          datum: release.vestingDatum,
+          validFrom: release.vestingDatum.startTime + 6_000,
+        }).length,
+      ).toBeGreaterThan(0);
+
+      expect(() =>
+        recoverStreamParts({
+          vestingUtxo,
+          datum: release.vestingDatum,
+          validFrom: release.vestingDatum.recoveryTime,
+        }),
+      ).toThrow(/Cannot recover/);
+
+      expect(
+        recoverStreamParts({
+          vestingUtxo,
+          datum: release.vestingDatum,
+          validFrom: release.vestingDatum.recoveryTime + 1_000,
+        }).length,
+      ).toBeGreaterThan(0);
+    },
+  );
+});
