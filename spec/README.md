@@ -21,5 +21,7 @@ against: if the code and the spec disagree, one of them is wrong.
 
 ## Documents
 
+- [`ourogrants.md`](ourogrants.md): the OuroGrants treasury-to-vesting grant
+  streaming protocol specification (composing ContractsLibrary v0.2.0 + `stream_guard`).
 - [`giftcard.md`](giftcard.md): the gift-card example protocol shipped with the
-  generated project. Replace it with your own protocol's spec.
+  generated project.
