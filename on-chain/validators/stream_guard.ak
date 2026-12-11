@@ -139,6 +139,8 @@ pub fn validate_stream_guard(
 
   and {
     wallet_in.output.address.payment_credential == wallet,
+    wallet_cont.address == wallet_in.output.address,
+    wallet_cont.reference_script == None,
     assets.has_nft(wallet_in.output.value, wallet_hash, wallet_token_name),
     assets.has_nft(wallet_cont.value, wallet_hash, wallet_token_name),
     // Rule 4: non-ada assets in the wallet are unchanged.
@@ -723,6 +725,41 @@ test withdraw_rejects_rewritten_stateless_data() fail {
     ..valid_spend_tx(),
     outputs: [
       wallet_output(15_000_000, extra_token(), [Pair(own_hash, bad_data)]),
+      vesting_output(5_000_000, valid_vesting_datum(5_000_000)),
+    ],
+  }
+  run_withdraw(tx)
+}
+
+// Wallet continuation: address (e.g. stake credential) change rejected
+test withdraw_rejects_wallet_continuation_address_change() fail {
+  let moved_wallet = Output {
+    ..wallet_output(15_000_000, extra_token(), stateless_spenders()),
+    address: Address {
+      payment_credential: Script(wallet_hash),
+      stake_credential: Some(Inline(VerificationKey(payer_vkh))),
+    },
+  }
+  let tx = Transaction {
+    ..valid_spend_tx(),
+    outputs: [
+      moved_wallet,
+      vesting_output(5_000_000, valid_vesting_datum(5_000_000)),
+    ],
+  }
+  run_withdraw(tx)
+}
+
+// Wallet continuation: attached reference script rejected
+test withdraw_rejects_wallet_continuation_reference_script() fail {
+  let ref_wallet = Output {
+    ..wallet_output(15_000_000, extra_token(), stateless_spenders()),
+    reference_script: Some(wallet_hash),
+  }
+  let tx = Transaction {
+    ..valid_spend_tx(),
+    outputs: [
+      ref_wallet,
       vesting_output(5_000_000, valid_vesting_datum(5_000_000)),
     ],
   }

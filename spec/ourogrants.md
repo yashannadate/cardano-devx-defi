@@ -105,7 +105,9 @@ datums) and enforces:
    `tx.inputs`. Key inputs (fee payer) and reference inputs (`settings` UTxO)
    are allowed.
 2. **Single wallet continuation**: there is exactly one output at `wallet`, and
-   it carries the `wallet_token_name` NFT.
+   it carries the `wallet_token_name` NFT, preserves the spent wallet input's
+   exact address (`wallet_cont.address == wallet_in.output.address`), and
+   carries no reference script (`wallet_cont.reference_script == None`).
 3. **Per-tx release cap**: `paid_out = lovelace_of(wallet_in) - lovelace_of(wallet_cont)`
    satisfies `0 <= paid_out <= max_release`.
 4. **Full vesting coverage**: `paid_out <= total_vesting_ada`, where
