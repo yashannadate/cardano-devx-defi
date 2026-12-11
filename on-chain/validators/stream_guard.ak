@@ -765,3 +765,30 @@ test withdraw_rejects_wallet_continuation_reference_script() fail {
   }
   run_withdraw(tx)
 }
+
+// Wallet continuation: accepts lovelace decreasing alongside sibling spender datum update
+test withdraw_accepts_wallet_datum_update_while_lovelace_decreases() {
+  let period_limit_hash = #"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let zero_data: Data = 0
+  let before_state: Data = Pair(1_000_000, 0)
+  let after_state: Data = Pair(1_000_000, 5_000_000)
+  let in_spenders: Pairs<ScriptHash, Data> = [
+    Pair(period_limit_hash, before_state), Pair(own_hash, zero_data),
+  ]
+  let out_spenders: Pairs<ScriptHash, Data> = [
+    Pair(period_limit_hash, after_state), Pair(own_hash, zero_data),
+  ]
+  let updated_in = Input {
+    output_reference: OutputReference { transaction_id: tx_id, output_index: 0 },
+    output: wallet_output(20_000_000, extra_token(), in_spenders),
+  }
+  let tx = Transaction {
+    ..valid_spend_tx(),
+    inputs: [updated_in, key_input(1, 5_000_000)],
+    outputs: [
+      wallet_output(15_000_000, extra_token(), out_spenders),
+      vesting_output(5_000_000, valid_vesting_datum(5_000_000)),
+    ],
+  }
+  run_withdraw(tx)
+}
