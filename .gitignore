@@ -24,3 +24,6 @@ off-chain/.env
 .DS_Store
 Thumbs.db
 .yaci-devnet.log
+devnet/logs/
+devnet/yaci-cli.history
+plutus.json
