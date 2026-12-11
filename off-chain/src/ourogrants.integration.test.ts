@@ -18,6 +18,7 @@ import {
 import { config as loadDotenv } from "dotenv";
 import { describe, expect, it } from "vitest";
 
+import { deployOuroGrantsProtocol } from "./deploy.js";
 import { resolveNetwork } from "./node.js";
 import {
   claimStream,
@@ -525,5 +526,27 @@ function collectMetrics(
 
       expect(allMetrics).toHaveLength(6);
     }, 240_000);
+
+    it("exercises the full deploy flow with published reference scripts on Yaci devnet", async () => {
+      const provider = new YaciProvider(indexerUrl, adminUrl);
+      const report = await deployOuroGrantsProtocol({
+        network: "preprod",
+        networkId: NETWORK_ID,
+        provider,
+        mnemonic: brewWords(),
+      });
+
+      expect(report.policyIds.settingsPolicyId).toMatch(/^[0-9a-f]{56}$/);
+      expect(report.policyIds.smartWalletPolicyId).toMatch(/^[0-9a-f]{56}$/);
+      expect(report.policyIds.streamGuardHash).toMatch(/^[0-9a-f]{56}$/);
+      expect(
+        report.transactions.publishReferenceScripts.length,
+      ).toBeGreaterThanOrEqual(2);
+      expect(report.transactions.releaseStream.txHash).toMatch(
+        /^[0-9a-f]{64}$/,
+      );
+      expect(report.transactions.claimStream.txHash).toMatch(/^[0-9a-f]{64}$/);
+      expect(report.demoStream.remainingVestingUtxo).not.toBeNull();
+    }, 180_000);
   },
 );

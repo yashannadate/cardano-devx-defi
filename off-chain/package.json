@@ -27,6 +27,8 @@
     "typecheck": "tsc --noEmit",
     "prestart": "npm run bundle-blueprint",
     "start": "tsx src/cli.ts",
+    "predeploy": "npm run bundle-blueprint",
+    "deploy": "tsx src/deploy.ts",
     "pretest": "npm run bundle-blueprint",
     "test": "vitest run --passWithNoTests"
   },

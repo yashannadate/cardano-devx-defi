@@ -1,7 +1,9 @@
 import {
   authorizationParts,
   cancelParts,
+  cancelRedeemer,
   claimParts,
+  claimRedeemer,
   type Credential,
   credentialToData,
   invokeWithdrawalScript,
@@ -9,6 +11,7 @@ import {
   lockParts,
   lovelaceSpendingPeriodLimitScript,
   registerWithdrawalScript,
+  requiredRemainder,
   type ScriptAuthorizer,
   SETTINGS_TOKEN_NAME,
   type SettingsDatum,
@@ -19,7 +22,9 @@ import {
   smartWalletScriptAddress,
   type SpendingPeriodState,
   spendingPeriodStateToData,
+  type VestedAsset,
   type VestingDatum,
+  vestingDatumToData,
   vestingScript,
   vestingScriptAddress,
   type WalletConfig,
@@ -38,20 +43,24 @@ import {
   guard,
   type IFetcher,
   type ISubmitter,
+  mConStr0,
   type MeshFormatWallet,
   mint,
   output,
   type PartEntry,
   type PlutusScript,
+  type PlutusScriptInput,
   type Provider,
   referenceInput,
   resolveScriptHash,
+  serializeNativeScript,
   type Signer,
   spend,
   TxBuilder,
   type TxBuilderOptions,
   type UTxO,
   validity,
+  withdrawal,
 } from "@meshsdk/core";
 
 import {
@@ -73,6 +82,39 @@ export const DEFAULT_RELEASE_TTL_MS = 20_000;
 export const STREAM_GUARD_VALIDATOR_SUFFIX = "stream_guard.withdraw";
 
 export type TreasuryPayer = MeshFormatWallet & Signer;
+
+export type TreasuryScriptRole =
+  | "settings"
+  | "wallet"
+  | "vesting"
+  | "periodLimit"
+  | "streamGuard";
+
+export type TreasuryReferenceUtxos = Partial<Record<TreasuryScriptRole, UTxO>>;
+
+export interface ReferenceScriptEntry<K extends string = TreasuryScriptRole> {
+  key: K;
+  script: PlutusScript;
+}
+
+export interface PublishReferenceScriptsOptions<
+  K extends string = TreasuryScriptRole,
+> extends ProviderBundle {
+  payer: TreasuryPayer;
+  entries: Array<ReferenceScriptEntry<K>>;
+  destinationAddress?: string;
+  networkId?: 0 | 1;
+  maxScriptBytesPerTx?: number;
+}
+
+export interface PublishReferenceScriptsResult<
+  K extends string = TreasuryScriptRole,
+> {
+  referenceAddress: string;
+  referenceUtxos: Record<K, UTxO>;
+  txHashes: string[];
+  builtTxs: BuiltTx[];
+}
 
 export interface StreamGuardParams {
   wallet: Credential;
@@ -231,6 +273,7 @@ export interface ReleaseStreamPartsParams {
   durationMs: number;
   graceMs: number;
   minVestingLovelace?: bigint;
+  referenceScripts?: TreasuryReferenceUtxos;
   /**
    * When false, skips client-side policy guards so tests can construct
    * violating transactions to verify on-chain rejection. Defaults to true.
@@ -250,6 +293,7 @@ export interface ReleaseStreamOptions extends ProviderBundle {
   startTime?: number;
   ttlMs?: number;
   minRemainingInPeriodMs?: number;
+  referenceScripts?: TreasuryReferenceUtxos;
   enforcePolicyChecks?: boolean;
 }
 
@@ -269,6 +313,7 @@ export interface ClaimStreamOptions extends ProviderBundle {
   validFrom?: number;
   authorizer?: ScriptAuthorizer;
   minUtxoLovelace?: bigint;
+  referenceScripts?: TreasuryReferenceUtxos;
 }
 
 export interface ClaimStreamResult {
@@ -285,6 +330,7 @@ export interface RecoverStreamOptions extends ProviderBundle {
   waitForRecovery?: boolean;
   waitTimeoutMs?: number;
   authorizer?: ScriptAuthorizer;
+  referenceScripts?: TreasuryReferenceUtxos;
 }
 
 export interface RecoverStreamResult {
@@ -667,13 +713,25 @@ export function releaseStreamParts(p: ReleaseStreamPartsParams): {
 
   const parts: PartEntry[] = [
     p.signerKeyHashes.map((keyHash) => guard.pubKey({ keyHash })),
-    [p.treasury.scripts.periodLimit, p.treasury.scripts.streamGuard].map(
-      invokeWithdrawalScript,
+    buildSpenderWithdrawalParts(
+      [
+        {
+          script: p.treasury.scripts.periodLimit,
+          refUtxo: p.referenceScripts?.periodLimit,
+        },
+        {
+          script: p.treasury.scripts.streamGuard,
+          refUtxo: p.referenceScripts?.streamGuard,
+        },
+      ],
     ),
     validity({ from: p.validFrom, until: p.validUntil }),
     spend.plutus({
       utxo: p.treasury.walletUtxo,
-      script: p.treasury.scripts.wallet,
+      script: toPlutusScriptInput(
+        p.treasury.scripts.wallet,
+        p.referenceScripts?.wallet,
+      ),
       redeemer: { data: walletSpendRedeemer() },
     }),
     referenceInput({ utxo: p.treasury.settingsUtxo }),
@@ -697,20 +755,140 @@ export function releaseStreamParts(p: ReleaseStreamPartsParams): {
   return { parts, vestingDatum, nextPeriodState, nextWalletDatum };
 }
 
+export function unspendableReferenceAddress(networkId: 0 | 1 = 0): string {
+  return serializeNativeScript({ type: "any", scripts: [] }, undefined, networkId)
+    .address;
+}
+
+export function toPlutusScriptInput(
+  script: PlutusScript,
+  refUtxo?: UTxO,
+): PlutusScriptInput {
+  if (!refUtxo) return script;
+  return {
+    reference: refUtxo,
+    scriptHash: resolveScriptHash(script.code, script.version),
+    version: script.version,
+  };
+}
+
+function buildSpenderWithdrawalParts(
+  entries: Array<{ script: PlutusScript; refUtxo?: UTxO }>,
+): PartEntry[] {
+  return entries.map(({ script, refUtxo }) =>
+    refUtxo
+      ? withdrawal.plutus({
+          script: toPlutusScriptInput(script, refUtxo),
+          redeemer: { data: mConStr0([]) },
+          amount: 0n,
+        })
+      : invokeWithdrawalScript(script),
+  );
+}
+
+export function chunkReferenceScripts<K extends string>(
+  entries: Array<ReferenceScriptEntry<K>>,
+  maxScriptBytesPerTx = 12_000,
+): Array<Array<ReferenceScriptEntry<K>>> {
+  if (maxScriptBytesPerTx <= 0) {
+    throw new Error("maxScriptBytesPerTx must be positive");
+  }
+  const batches: Array<Array<ReferenceScriptEntry<K>>> = [];
+  let current: Array<ReferenceScriptEntry<K>> = [];
+  let currentBytes = 0;
+
+  for (const entry of entries) {
+    const bytes = entry.script.code.length / 2;
+    if (current.length > 0 && currentBytes + bytes > maxScriptBytesPerTx) {
+      batches.push(current);
+      current = [entry];
+      currentBytes = bytes;
+    } else {
+      current.push(entry);
+      currentBytes += bytes;
+    }
+  }
+  if (current.length > 0) batches.push(current);
+  return batches;
+}
+
+export function publishReferenceScriptsParts<K extends string>(p: {
+  entries: Array<ReferenceScriptEntry<K>>;
+  destinationAddress: string;
+}): PartEntry[] {
+  return p.entries.map((entry) =>
+    output({
+      label: `ref:${entry.key}`,
+      address: p.destinationAddress,
+      value: {},
+      scriptRef: entry.script,
+    }),
+  );
+}
+
+function remainderAssets(
+  remainder: VestedAsset[],
+  minLovelace: bigint,
+): Asset[] {
+  const assets: Asset[] = [];
+  let hasAda = false;
+  for (const item of remainder) {
+    const unit =
+      item.policyId === "" ? "lovelace" : item.policyId + item.assetName;
+    if (unit === "lovelace") {
+      hasAda = true;
+      const qty = item.total < minLovelace ? minLovelace : item.total;
+      if (qty > 0n) assets.push({ unit, quantity: qty.toString() });
+    } else if (item.total > 0n) {
+      assets.push({ unit, quantity: item.total.toString() });
+    }
+  }
+  if (!hasAda && minLovelace > 0n) {
+    assets.unshift({ unit: "lovelace", quantity: minLovelace.toString() });
+  }
+  return assets;
+}
+
 export function claimStreamParts(p: {
   vestingUtxo: UTxO;
   datum: VestingDatum;
   validFrom: number;
   authorizer?: ScriptAuthorizer;
   minUtxoLovelace?: bigint;
+  referenceScripts?: TreasuryReferenceUtxos;
 }): PartEntry[] {
-  return claimParts({
-    vestingUtxo: p.vestingUtxo,
-    datum: p.datum,
-    validFrom: p.validFrom,
-    authorizer: p.authorizer,
-    minUtxoLovelace: p.minUtxoLovelace ?? DEFAULT_VESTING_MIN_LOVELACE,
-  });
+  if (!p.referenceScripts?.vesting) {
+    return claimParts({
+      vestingUtxo: p.vestingUtxo,
+      datum: p.datum,
+      validFrom: p.validFrom,
+      authorizer: p.authorizer,
+      minUtxoLovelace: p.minUtxoLovelace ?? DEFAULT_VESTING_MIN_LOVELACE,
+    });
+  }
+  if (p.datum.startTime >= p.datum.endTime) {
+    throw new Error("Invalid schedule: startTime must be < endTime");
+  }
+  const minLovelace = p.minUtxoLovelace ?? DEFAULT_VESTING_MIN_LOVELACE;
+  const remainder = requiredRemainder(p.datum, p.validFrom);
+  return [
+    spend.plutus({
+      utxo: p.vestingUtxo,
+      script: toPlutusScriptInput(
+        vestingScript(),
+        p.referenceScripts.vesting,
+      ),
+      redeemer: { data: claimRedeemer() },
+    }),
+    remainder.length > 0 &&
+      output({
+        address: p.vestingUtxo.output.address,
+        value: remainderAssets(remainder, minLovelace),
+        datum: { type: "inline", data: vestingDatumToData(p.datum) },
+      }),
+    authorizationParts(p.datum.beneficiary, p.authorizer),
+    validity({ from: p.validFrom }),
+  ];
 }
 
 export function recoverStreamParts(p: {
@@ -718,18 +896,38 @@ export function recoverStreamParts(p: {
   datum: VestingDatum;
   validFrom: number;
   authorizer?: ScriptAuthorizer;
+  referenceScripts?: TreasuryReferenceUtxos;
 }): PartEntry[] {
   if (p.validFrom <= p.datum.recoveryTime) {
     throw new Error(
       `Cannot recover at or before recoveryTime: validFrom (${p.validFrom}) must be > recoveryTime (${p.datum.recoveryTime})`,
     );
   }
-  return cancelParts({
-    vestingUtxo: p.vestingUtxo,
-    datum: p.datum,
-    validFrom: p.validFrom,
-    authorizer: p.authorizer,
-  });
+  if (!p.referenceScripts?.vesting) {
+    return cancelParts({
+      vestingUtxo: p.vestingUtxo,
+      datum: p.datum,
+      validFrom: p.validFrom,
+      authorizer: p.authorizer,
+    });
+  }
+  if (!(p.datum.startTime < p.datum.endTime && p.datum.endTime < p.datum.recoveryTime)) {
+    throw new Error(
+      "Invalid schedule: require startTime < endTime < recoveryTime",
+    );
+  }
+  return [
+    spend.plutus({
+      utxo: p.vestingUtxo,
+      script: toPlutusScriptInput(
+        vestingScript(),
+        p.referenceScripts.vesting,
+      ),
+      redeemer: { data: cancelRedeemer() },
+    }),
+    authorizationParts(p.datum.locker, p.authorizer),
+    validity({ from: p.validFrom }),
+  ];
 }
 
 export async function getChainTip(
@@ -963,11 +1161,18 @@ export async function createTreasury(
     throw new Error("Settings UTxO not found in confirmed launch outputs");
   }
 
-  const postLaunchUtxos = (await resolvePayerUtxos(opts.payer, opts.provider)).filter(
+  let postLaunchUtxos = (
+    await resolvePayerUtxos(opts.payer, opts.provider)
+  ).filter(
     (u) =>
       u.input.txHash !== settingsSeedUtxo.input.txHash ||
       u.input.outputIndex !== settingsSeedUtxo.input.outputIndex,
   );
+  if (postLaunchUtxos.length === 0) {
+    postLaunchUtxos = settingsOutputs.filter(
+      (u) => u.output.address !== tempDerived.addresses.settingsAddress,
+    );
+  }
   const walletSeedUtxo = pickLargestUtxo(postLaunchUtxos);
   const derived = deriveTreasuryScripts(
     {
@@ -1061,6 +1266,97 @@ export async function createTreasury(
   };
 }
 
+export async function publishReferenceScripts<K extends string>(
+  opts: PublishReferenceScriptsOptions<K>,
+): Promise<PublishReferenceScriptsResult<K>> {
+  const txBuilder = createTxBuilder(opts);
+  const pollOpts = {
+    timeoutMs: opts.confirmTimeoutMs,
+    pollIntervalMs: opts.pollIntervalMs,
+  };
+  const referenceAddress =
+    opts.destinationAddress ??
+    unspendableReferenceAddress(opts.networkId ?? 0);
+  const batches = chunkReferenceScripts(
+    opts.entries,
+    opts.maxScriptBytesPerTx,
+  );
+  const referenceUtxos = {} as Record<K, UTxO>;
+  const txHashes: string[] = [];
+  const builtTxs: BuiltTx[] = [];
+
+  for (const batch of batches) {
+    const built = await txBuilder.build(
+      publishReferenceScriptsParts({
+        entries: batch,
+        destinationAddress: referenceAddress,
+      }),
+      { payer: opts.payer },
+    );
+    await built.sign({ signers: [opts.payer], partial: false });
+    await built.submit();
+
+    const outputs = await waitForTxConfirmation(
+      opts.provider,
+      built.txHash,
+      pollOpts,
+    );
+    const addressOutputs = outputs.filter(
+      (u) => u.output.address === referenceAddress,
+    );
+
+    batch.forEach((entry, idx) => {
+      const expectedHash = resolveScriptHash(
+        entry.script.code,
+        entry.script.version,
+      );
+      const matched =
+        addressOutputs.find((u) => u.output.scriptHash === expectedHash) ??
+        addressOutputs.find((u) => u.input.outputIndex === idx) ??
+        addressOutputs[idx];
+      if (!matched) {
+        throw new Error(
+          `Reference script output for "${entry.key}" (${expectedHash}) not found in tx ${built.txHash}`,
+        );
+      }
+      referenceUtxos[entry.key] = matched;
+    });
+
+    txHashes.push(built.txHash);
+    builtTxs.push(built);
+  }
+
+  return { referenceAddress, referenceUtxos, txHashes, builtTxs };
+}
+
+export async function publishTreasuryReferenceScripts(
+  opts: ProviderBundle & {
+    payer: TreasuryPayer;
+    treasury: Pick<TreasuryState, "scripts" | "networkId">;
+    destinationAddress?: string;
+    maxScriptBytesPerTx?: number;
+  },
+): Promise<PublishReferenceScriptsResult<TreasuryScriptRole>> {
+  const entries: Array<ReferenceScriptEntry<TreasuryScriptRole>> = [
+    { key: "settings", script: opts.treasury.scripts.settings },
+    { key: "wallet", script: opts.treasury.scripts.wallet },
+    { key: "vesting", script: opts.treasury.scripts.vesting },
+    { key: "periodLimit", script: opts.treasury.scripts.periodLimit },
+    { key: "streamGuard", script: opts.treasury.scripts.streamGuard },
+  ];
+  return publishReferenceScripts({
+    provider: opts.provider,
+    network: opts.network,
+    confirmTimeoutMs: opts.confirmTimeoutMs,
+    pollIntervalMs: opts.pollIntervalMs,
+    payer: opts.payer,
+    entries,
+    destinationAddress: opts.destinationAddress,
+    networkId: opts.treasury.networkId,
+    maxScriptBytesPerTx: opts.maxScriptBytesPerTx,
+  });
+}
+
 export async function depositToTreasury(
   opts: DepositTreasuryOptions,
 ): Promise<{ treasury: TreasuryState; txHash: string; built: BuiltTx }> {
@@ -1150,6 +1446,7 @@ export async function releaseStream(
       startTime: opts.startTime,
       durationMs: opts.durationMs,
       graceMs: opts.graceMs,
+      referenceScripts: opts.referenceScripts,
       enforcePolicyChecks: opts.enforcePolicyChecks,
     });
 
@@ -1215,6 +1512,7 @@ export async function claimStream(
       validFrom,
       authorizer: opts.authorizer,
       minUtxoLovelace: opts.minUtxoLovelace,
+      referenceScripts: opts.referenceScripts,
     }),
     { payer: opts.payer },
   );
@@ -1283,6 +1581,7 @@ export async function recoverStream(
       datum: opts.stream.datum,
       validFrom,
       authorizer: opts.authorizer,
+      referenceScripts: opts.referenceScripts,
     }),
     { payer: opts.payer },
   );

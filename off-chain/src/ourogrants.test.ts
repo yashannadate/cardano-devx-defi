@@ -5,9 +5,11 @@ import {
   TxBuilder,
   type UTxO,
 } from "@meshsdk/core";
+import { toScriptRef } from "@meshsdk/core-cst";
 import { describe, expect, it } from "vitest";
 
 import {
+  chunkReferenceScripts,
   claimStreamParts,
   computeRecoveryValidFrom,
   computeReleaseValidityWindow,
@@ -18,9 +20,11 @@ import {
   hasOuroGrantsBlueprint,
   launchTreasurySettingsParts,
   mintTreasuryWalletParts,
+  publishReferenceScriptsParts,
   recoverStreamParts,
   releaseStreamParts,
   streamGuardScript,
+  unspendableReferenceAddress,
 } from "./ourogrants.js";
 
 const bundled = hasOuroGrantsBlueprint();
@@ -260,6 +264,89 @@ describe("OuroGrants off-chain unit tests", () => {
           vestingUtxo,
           datum: release.vestingDatum,
           validFrom: release.vestingDatum.recoveryTime + 1_000,
+        }).length,
+      ).toBeGreaterThan(0);
+
+      const refAddr = unspendableReferenceAddress(0);
+      expect(refAddr.startsWith("addr_test1")).toBe(true);
+
+      const scriptEntries = [
+        { key: "settings" as const, script: derived.scripts.settings },
+        { key: "wallet" as const, script: derived.scripts.wallet },
+        { key: "vesting" as const, script: derived.scripts.vesting },
+        { key: "periodLimit" as const, script: derived.scripts.periodLimit },
+        { key: "streamGuard" as const, script: derived.scripts.streamGuard },
+      ];
+      const batches = chunkReferenceScripts(scriptEntries, 12_000);
+      expect(batches.length).toBeGreaterThanOrEqual(2);
+      for (const batch of batches) {
+        const batchBytes = batch.reduce(
+          (sum, e) => sum + e.script.code.length / 2,
+          0,
+        );
+        expect(batchBytes).toBeLessThanOrEqual(12_000);
+        expect(
+          publishReferenceScriptsParts({
+            entries: batch,
+            destinationAddress: refAddr,
+          }).length,
+        ).toBe(batch.length);
+      }
+
+      const mockRef = (keyHashSeed: string, script: typeof derived.scripts.wallet, idx: number): UTxO => ({
+        input: { txHash: keyHashSeed.repeat(64), outputIndex: idx },
+        output: {
+          address: refAddr,
+          amount: [{ unit: "lovelace", quantity: "25000000" }],
+          scriptHash: derived.hashes[
+            keyHashSeed === "1"
+              ? "walletHash"
+              : keyHashSeed === "2"
+                ? "periodLimitHash"
+                : keyHashSeed === "3"
+                  ? "streamGuardHash"
+                  : "vestingHash"
+          ],
+          scriptRef: toScriptRef(script).toCbor().toString(),
+        },
+      });
+      const referenceScripts = {
+        wallet: mockRef("1", derived.scripts.wallet, 0),
+        periodLimit: mockRef("2", derived.scripts.periodLimit, 1),
+        streamGuard: mockRef("3", derived.scripts.streamGuard, 2),
+        vesting: mockRef("4", derived.scripts.vesting, 3),
+      };
+
+      expect(
+        releaseStreamParts({
+          treasury: treasurySlice,
+          beneficiary: BENEFICIARY_CRED,
+          amountLovelace: 8_000_000n,
+          signerKeyHashes: [HASH_A, HASH_B],
+          validFrom,
+          validUntil,
+          periodEnd,
+          durationMs: 12_000,
+          graceMs: 6_000,
+          referenceScripts,
+        }).parts.length,
+      ).toBeGreaterThan(0);
+
+      expect(
+        claimStreamParts({
+          vestingUtxo,
+          datum: release.vestingDatum,
+          validFrom: release.vestingDatum.startTime + 6_000,
+          referenceScripts,
+        }).length,
+      ).toBeGreaterThan(0);
+
+      expect(
+        recoverStreamParts({
+          vestingUtxo,
+          datum: release.vestingDatum,
+          validFrom: release.vestingDatum.recoveryTime + 1_000,
+          referenceScripts,
         }).length,
       ).toBeGreaterThan(0);
     },

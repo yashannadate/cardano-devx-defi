@@ -36,7 +36,47 @@ export type ChainProvider = BlockfrostProvider | YaciProvider;
 
 export type ProviderConfig =
   | { kind: "yaci"; url: string; adminUrl?: string }
-  | { kind: "blockfrost"; url: string };
+  | { kind: "blockfrost"; url: string; apiKey?: string; network?: Network };
+
+export function cleanEnvValue(value: string | undefined): string {
+  const trimmed = (value ?? "").trim();
+  if (
+    (trimmed.startsWith("<") && trimmed.endsWith(">")) ||
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function resolveBlockfrostUrlAndKey(network: Network): {
+  url: string;
+  apiKey: string;
+} | null {
+  const blockfrostProjectId = cleanEnvValue(process.env.BLOCKFROST_PROJECT_ID);
+  const demeterKey = cleanEnvValue(process.env.DEMETER_API_KEY);
+  const apiKey = blockfrostProjectId || demeterKey;
+
+  const customUrl = (
+    (network === "preprod"
+      ? cleanEnvValue(process.env.BLOCKFROST_PREPROD_URL)
+      : "") || cleanEnvValue(process.env.BLOCKFROST_URL)
+  ).replace(/\/+$/, "");
+
+  if (customUrl) {
+    return { url: customUrl, apiKey };
+  }
+  if (!apiKey) return null;
+
+  if (/^(mainnet|preprod|preview)[A-Za-z0-9]{16,}$/.test(apiKey)) {
+    return {
+      url: `https://cardano-${network}.blockfrost.io/api/v0`,
+      apiKey,
+    };
+  }
+  return { url: demeterUrl(network, apiKey), apiKey: "" };
+}
 
 export type GiftCardEnv = {
   network: Network;
@@ -60,46 +100,81 @@ export type EnvResult =
  * MNEMONIC. CARDANO_NETWORK is optional (preview | preprod | mainnet;
  * default preview).
  */
-export function loadEnv(
+export interface ProviderEnvState {
+  network: Network;
+  networkId: 0 | 1;
+  provider?: ProviderConfig;
+  mnemonic?: string[];
+  missingProvider: string[];
+  hasMnemonic: boolean;
+}
+
+export function inspectEnv(
   envFiles = ["../.env", ".env.local", ".env"],
-): EnvResult {
+): ProviderEnvState {
   for (const path of envFiles) {
     if (existsSync(path)) loadDotenv({ path, override: false });
   }
 
-  const network = (process.env.CARDANO_NETWORK ?? "preview") as Network;
-  const mnemonicRaw = process.env.MNEMONIC ?? "";
-  const indexerUrl = (process.env.INDEXER_URL ?? "").trim();
+  const networkRaw = (cleanEnvValue(process.env.CARDANO_NETWORK) ||
+    "preview") as Network;
+  const networkValid = networkRaw in NETWORK_IDS;
+  const network: Network = networkValid ? networkRaw : "preview";
+  const mnemonicRaw = cleanEnvValue(process.env.MNEMONIC);
+  const indexerUrl = cleanEnvValue(process.env.INDEXER_URL);
 
-  const missing: string[] = [];
-  if (!(network in NETWORK_IDS))
-    missing.push("CARDANO_NETWORK (one of preview|preprod|mainnet)");
-
-  // The connection seam: a local devnet (INDEXER_URL) wins over Demeter.
-  let provider: ProviderConfig;
-  if (indexerUrl) {
-    const adminUrl = (process.env.YACI_ADMIN_URL ?? "").trim();
-    provider = { kind: "yaci", url: indexerUrl, adminUrl: adminUrl || undefined };
-  } else {
-    const apiKey = (process.env.DEMETER_API_KEY ?? "").trim();
-    if (!apiKey) missing.push("DEMETER_API_KEY (or start a local devnet: INDEXER_URL)");
-    provider = {
-      kind: "blockfrost",
-      url: demeterUrl(network in NETWORK_IDS ? network : "preview", apiKey),
-    };
+  const missingProvider: string[] = [];
+  if (!networkValid) {
+    missingProvider.push("CARDANO_NETWORK (one of preview|preprod|mainnet)");
   }
 
-  // A signing wallet is needed in both modes.
-  if (!mnemonicRaw.trim()) missing.push("MNEMONIC");
-  if (missing.length > 0) return { ok: false, missing };
+  let provider: ProviderConfig | undefined;
+  if (indexerUrl) {
+    const adminUrl = cleanEnvValue(process.env.YACI_ADMIN_URL);
+    provider = { kind: "yaci", url: indexerUrl, adminUrl: adminUrl || undefined };
+  } else {
+    const bf = resolveBlockfrostUrlAndKey(network);
+    if (!bf) {
+      missingProvider.push(
+        "DEMETER_API_KEY or BLOCKFROST_PROJECT_ID (or start a local devnet: INDEXER_URL)",
+      );
+    } else {
+      provider = {
+        kind: "blockfrost",
+        url: bf.url,
+        apiKey: bf.apiKey || undefined,
+        network,
+      };
+    }
+  }
+
+  return {
+    network,
+    networkId: NETWORK_IDS[network],
+    provider,
+    mnemonic: mnemonicRaw ? mnemonicRaw.split(/\s+/) : undefined,
+    missingProvider,
+    hasMnemonic: Boolean(mnemonicRaw),
+  };
+}
+
+export function loadEnv(
+  envFiles = ["../.env", ".env.local", ".env"],
+): EnvResult {
+  const state = inspectEnv(envFiles);
+  const missing = [...state.missingProvider];
+  if (!state.hasMnemonic || !state.mnemonic) missing.push("MNEMONIC");
+  if (missing.length > 0 || !state.provider || !state.mnemonic) {
+    return { ok: false, missing };
+  }
 
   return {
     ok: true,
     env: {
-      network,
-      networkId: NETWORK_IDS[network],
-      provider,
-      mnemonic: mnemonicRaw.trim().split(/\s+/),
+      network: state.network,
+      networkId: state.networkId,
+      provider: state.provider,
+      mnemonic: state.mnemonic,
     },
   };
 }
@@ -112,8 +187,25 @@ export function createProvider(config: ProviderConfig): ChainProvider {
       ? new YaciProvider(config.url, config.adminUrl)
       : new YaciProvider(config.url);
   }
-  // A URL (not a project id) selects Mesh's custom-endpoint mode.
-  return new BlockfrostProvider(config.url);
+  // A URL (not a project id) selects Mesh's custom-endpoint mode; apply
+  // optional project_id header and explicit network tag when configured.
+  const provider = new BlockfrostProvider(config.url);
+  const bf = provider as unknown as {
+    _axiosInstance?: {
+      defaults?: { headers?: { common?: Record<string, string> } };
+    };
+    _network?: string;
+  };
+  if (config.apiKey && bf._axiosInstance?.defaults?.headers) {
+    bf._axiosInstance.defaults.headers.common = {
+      ...bf._axiosInstance.defaults.headers.common,
+      project_id: config.apiKey,
+    };
+  }
+  if (config.network) {
+    bf._network = config.network;
+  }
+  return provider;
 }
 
 /**

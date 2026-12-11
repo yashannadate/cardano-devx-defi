@@ -38,5 +38,10 @@ create token lovelace: _install
 redeem txhash: _install
     npx tsx src/cli.ts redeem {{txhash}}
 
+# Deploy OuroGrants reference scripts, run one release and claim, and print
+# script addresses, policy IDs, and transaction hashes.
+deploy *args: _install
+    npm run --silent deploy -- {{args}}
+
 clean:
     @rm -rf node_modules dist
