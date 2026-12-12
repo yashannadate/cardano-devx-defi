@@ -25,6 +25,7 @@ import {
   resolveNetwork,
 } from "./node.js";
 import {
+  type AccountingMetadata,
   deriveTreasuryScripts,
   hasOuroGrantsBlueprint,
   releaseStream,
@@ -95,6 +96,8 @@ export interface ParsedReleaseArgs {
   durationMinutesInput: string;
   durationMs: number;
   yes: boolean;
+  profile?: string;
+  accountingMetadata?: AccountingMetadata;
 }
 
 export function parseOutRef(outRef: string): UTxO["input"] {
@@ -161,13 +164,54 @@ export function validatePreprodBeneficiaryAddress(
   return { kind: "key", hash: parsed.pubKeyHash };
 }
 
+const SAFE_PROFILE_NAME_RE = /^[a-zA-Z0-9_-]+$/;
+
 export function parseReleaseCliArgs(argv: string[]): ParsedReleaseArgs {
   const positional: string[] = [];
   let yes = false;
+  let profile: string | undefined;
+  const accounting: AccountingMetadata = {};
 
-  for (const arg of argv) {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
     if (arg === "--yes" || arg === "-y") {
       yes = true;
+    } else if (arg === "--profile" || arg.startsWith("--profile=")) {
+      const val =
+        arg === "--profile" ? argv[++i] : arg.slice("--profile=".length);
+      if (!val) throw new Error("Missing value for --profile");
+      profile = val.trim();
+      if (!SAFE_PROFILE_NAME_RE.test(profile)) {
+        throw new Error(
+          `Invalid deployment profile name "${profile}": expected [a-zA-Z0-9_-]+`,
+        );
+      }
+    } else if (arg === "--program" || arg.startsWith("--program=")) {
+      const val =
+        arg === "--program" ? argv[++i] : arg.slice("--program=".length);
+      if (val === undefined) throw new Error("Missing value for --program");
+      accounting.program = val;
+    } else if (arg === "--category" || arg.startsWith("--category=")) {
+      const val =
+        arg === "--category" ? argv[++i] : arg.slice("--category=".length);
+      if (val === undefined) throw new Error("Missing value for --category");
+      accounting.category = val;
+    } else if (arg === "--memo" || arg.startsWith("--memo=")) {
+      const val = arg === "--memo" ? argv[++i] : arg.slice("--memo=".length);
+      if (val === undefined) throw new Error("Missing value for --memo");
+      accounting.memo = val;
+    } else if (
+      arg === "--evidence-hash" ||
+      arg.startsWith("--evidence-hash=")
+    ) {
+      const val =
+        arg === "--evidence-hash"
+          ? argv[++i]
+          : arg.slice("--evidence-hash=".length);
+      if (val === undefined) {
+        throw new Error("Missing value for --evidence-hash");
+      }
+      accounting.evidenceHash = val;
     } else if (arg.startsWith("-")) {
       throw new Error(`Unknown flag "${arg}"`);
     } else {
@@ -177,7 +221,7 @@ export function parseReleaseCliArgs(argv: string[]): ParsedReleaseArgs {
 
   if (positional.length !== 3) {
     throw new Error(
-      "Usage: just release <beneficiary_addr> <ada> <duration_minutes> [--yes]",
+      "Usage: just release <beneficiary_addr> <ada> <duration_minutes> [--yes] [--profile <name>] [--program <text>] [--category <text>] [--memo <text>] [--evidence-hash <text>]",
     );
   }
 
@@ -190,6 +234,13 @@ export function parseReleaseCliArgs(argv: string[]): ParsedReleaseArgs {
   const amountLovelace = parseAdaToLovelace(adaInput);
   const durationMs = parseDurationMinutesToMs(durationMinutesInput);
 
+  const hasAccounting = Boolean(
+    accounting.program?.trim() ||
+      accounting.category?.trim() ||
+      accounting.memo?.trim() ||
+      accounting.evidenceHash?.trim(),
+  );
+
   return {
     beneficiaryAddress: beneficiaryAddress.trim(),
     adaInput: adaInput.trim(),
@@ -197,6 +248,8 @@ export function parseReleaseCliArgs(argv: string[]): ParsedReleaseArgs {
     durationMinutesInput: durationMinutesInput.trim(),
     durationMs,
     yes,
+    ...(profile ? { profile } : {}),
+    ...(hasAccounting ? { accountingMetadata: accounting } : {}),
   };
 }
 
@@ -302,6 +355,19 @@ export function decodeLiveSettingsConfigFromUtxo(
   return { members, threshold };
 }
 
+export function resolveDeploymentProfilePath(
+  deploymentsDir: string,
+  profileName = "preprod",
+): string {
+  const trimmed = profileName.trim();
+  if (!SAFE_PROFILE_NAME_RE.test(trimmed)) {
+    throw new Error(
+      `Invalid deployment profile name "${profileName}": expected [a-zA-Z0-9_-]+`,
+    );
+  }
+  return resolve(deploymentsDir, `${trimmed}.json`);
+}
+
 export function loadPreprodManifest(
   manifestPath: string,
 ): PreprodDeploymentManifest {
@@ -317,6 +383,15 @@ export function loadPreprodManifest(
     );
   }
   return manifest;
+}
+
+export function loadDeploymentProfileManifest(
+  deploymentsDir: string,
+  profileName = "preprod",
+): PreprodDeploymentManifest {
+  return loadPreprodManifest(
+    resolveDeploymentProfilePath(deploymentsDir, profileName),
+  );
 }
 
 export async function reconstructTreasuryFromChain(opts: {
@@ -549,8 +624,11 @@ async function main(): Promise<void> {
     throw new Error("MNEMONIC is not set in off-chain/.env.local");
   }
 
-  const manifest = loadPreprodManifest(
-    resolve(repoRoot, "deployments", "preprod.json"),
+  const profileName =
+    parsed.profile ?? process.env.OUROGRANTS_PROFILE?.trim() ?? "preprod";
+  const manifest = loadDeploymentProfileManifest(
+    resolve(repoRoot, "deployments"),
+    profileName,
   );
 
   const provider = createProvider(envState.provider);
@@ -632,6 +710,7 @@ async function main(): Promise<void> {
     ttlMs: 90_000,
     minRemainingInPeriodMs: 120_000,
     referenceScripts,
+    accountingMetadata: parsed.accountingMetadata,
   });
 
   console.log(`txHash: ${released.txHash}`);

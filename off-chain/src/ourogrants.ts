@@ -45,6 +45,7 @@ import {
   type ISubmitter,
   mConStr0,
   type MeshFormatWallet,
+  metadata,
   mint,
   output,
   type PartEntry,
@@ -82,6 +83,19 @@ export const DEFAULT_SETTINGS_APPLY_DELAY_MS = 4_000;
 export const DEFAULT_RELEASE_TTL_MS = 20_000;
 export const STREAM_GUARD_VALIDATOR_SUFFIX = "stream_guard.withdraw";
 export const MAX_BATCH_STREAMS = 10;
+
+/**
+ * Single documented Cardano metadata label for OuroGrants public accounting
+ * visibility (informational only; never read or enforced on chain).
+ */
+export const OUROGRANTS_ACCOUNTING_METADATA_LABEL = 67400;
+
+export interface AccountingMetadata {
+  program?: string;
+  category?: string;
+  memo?: string;
+  evidenceHash?: string;
+}
 
 export type TreasuryPayer = MeshFormatWallet & Signer;
 
@@ -276,6 +290,7 @@ export interface ReleaseStreamPartsParams {
   graceMs: number;
   minVestingLovelace?: bigint;
   referenceScripts?: TreasuryReferenceUtxos;
+  accountingMetadata?: AccountingMetadata;
   /**
    * When false, skips client-side policy guards so tests can construct
    * violating transactions to verify on-chain rejection. Defaults to true.
@@ -296,6 +311,7 @@ export interface ReleaseStreamOptions extends ProviderBundle {
   ttlMs?: number;
   minRemainingInPeriodMs?: number;
   referenceScripts?: TreasuryReferenceUtxos;
+  accountingMetadata?: AccountingMetadata;
   enforcePolicyChecks?: boolean;
 }
 
@@ -349,6 +365,7 @@ export interface ReleaseBatchPartsParams {
   periodEnd: number;
   minVestingLovelace?: bigint;
   referenceScripts?: TreasuryReferenceUtxos;
+  accountingMetadata?: AccountingMetadata;
   /**
    * When false, skips client-side policy guards so tests can construct
    * violating transactions to verify on-chain rejection. Defaults to true.
@@ -374,6 +391,7 @@ export interface ReleaseBatchOptions extends ProviderBundle {
   ttlMs?: number;
   minRemainingInPeriodMs?: number;
   referenceScripts?: TreasuryReferenceUtxos;
+  accountingMetadata?: AccountingMetadata;
   enforcePolicyChecks?: boolean;
 }
 
@@ -793,6 +811,97 @@ function buildUpdatedWalletDatum(
   return { nextPeriodState, nextWalletDatum };
 }
 
+const MAX_METADATA_TEXT_BYTES = 64;
+
+function encodeMetadatumText(text: string): string | string[] {
+  const encoder = new TextEncoder();
+  if (encoder.encode(text).length <= MAX_METADATA_TEXT_BYTES) {
+    return text;
+  }
+  const chunks: string[] = [];
+  let current = "";
+  let currentBytes = 0;
+  for (const ch of text) {
+    const chBytes = encoder.encode(ch).length;
+    if (currentBytes + chBytes > MAX_METADATA_TEXT_BYTES) {
+      chunks.push(current);
+      current = "";
+      currentBytes = 0;
+    }
+    current += ch;
+    currentBytes += chBytes;
+  }
+  if (current.length > 0) {
+    chunks.push(current);
+  }
+  return chunks;
+}
+
+function decodeMetadatumText(raw: unknown): string | undefined {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    return trimmed ? trimmed : undefined;
+  }
+  if (Array.isArray(raw) && raw.every((item) => typeof item === "string")) {
+    const joined = raw.join("").trim();
+    return joined ? joined : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Formats optional public accounting metadata into Cardano metadata map values
+ * respecting Cardano's 64-byte UTF-8 string limit per chunk.
+ * Public visibility only — never read or enforced on chain.
+ */
+export function formatAccountingMetadataValue(
+  input?: AccountingMetadata | null,
+): Record<string, string | string[]> | null {
+  if (!input) return null;
+  const out: Record<string, string | string[]> = {};
+  for (const key of [
+    "program",
+    "category",
+    "memo",
+    "evidenceHash",
+  ] as const) {
+    const raw = input[key];
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    out[key] = encodeMetadatumText(trimmed);
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+/** Builds Mesh `metadata(...)` parts under `OUROGRANTS_ACCOUNTING_METADATA_LABEL` when non-empty. */
+export function accountingMetadataParts(
+  input?: AccountingMetadata | null,
+  label = OUROGRANTS_ACCOUNTING_METADATA_LABEL,
+): PartEntry[] {
+  const value = formatAccountingMetadataValue(input);
+  if (!value) return [];
+  return [metadata({ metadataLabel: label, value })];
+}
+
+/** Parses public accounting metadata payload encoded under `OUROGRANTS_ACCOUNTING_METADATA_LABEL`. */
+export function parseAccountingMetadata(raw: unknown): AccountingMetadata | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  const parsed: AccountingMetadata = {};
+  const program = decodeMetadatumText(obj.program);
+  const category = decodeMetadatumText(obj.category);
+  const memo = decodeMetadatumText(obj.memo);
+  const evidenceHash = decodeMetadatumText(obj.evidenceHash);
+  if (program) parsed.program = program;
+  if (category) parsed.category = category;
+  if (memo) parsed.memo = memo;
+  if (evidenceHash) parsed.evidenceHash = evidenceHash;
+  return Object.keys(parsed).length > 0 ? parsed : null;
+}
+
 function assembleTreasurySpendParts(p: {
   treasury: ReleaseStreamPartsParams["treasury"];
   signerKeyHashes: string[];
@@ -803,6 +912,7 @@ function assembleTreasurySpendParts(p: {
   nextWalletDatum: WalletDatum;
   minVestingLovelace: bigint;
   referenceScripts?: TreasuryReferenceUtxos;
+  accountingMetadata?: AccountingMetadata;
 }): PartEntry[] {
   return [
     p.signerKeyHashes.map((keyHash) => guard.pubKey({ keyHash })),
@@ -845,6 +955,7 @@ function assembleTreasurySpendParts(p: {
       ),
       datum: { type: "inline", data: walletDatumToData(p.nextWalletDatum) },
     }),
+    ...accountingMetadataParts(p.accountingMetadata),
   ];
 }
 
@@ -910,6 +1021,7 @@ export function releaseStreamParts(p: ReleaseStreamPartsParams): {
     nextWalletDatum,
     minVestingLovelace: p.minVestingLovelace ?? DEFAULT_VESTING_MIN_LOVELACE,
     referenceScripts: p.referenceScripts,
+    accountingMetadata: p.accountingMetadata,
   });
 
   return { parts, vestingDatum, nextPeriodState, nextWalletDatum };
@@ -1006,6 +1118,7 @@ export function releaseBatchParts(
     nextWalletDatum,
     minVestingLovelace: minVesting,
     referenceScripts: p.referenceScripts,
+    accountingMetadata: p.accountingMetadata,
   });
 
   return {
@@ -1761,6 +1874,7 @@ export async function releaseStream(
       durationMs: opts.durationMs,
       graceMs: opts.graceMs,
       referenceScripts: opts.referenceScripts,
+      accountingMetadata: opts.accountingMetadata,
       enforcePolicyChecks: opts.enforcePolicyChecks,
     });
 
@@ -1841,6 +1955,7 @@ export async function releaseBatch(
     periodEnd,
     minVestingLovelace: opts.minVestingLovelace,
     referenceScripts: opts.referenceScripts,
+    accountingMetadata: opts.accountingMetadata,
     enforcePolicyChecks: opts.enforcePolicyChecks,
   });
 
