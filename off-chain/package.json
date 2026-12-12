@@ -29,6 +29,8 @@
     "start": "tsx src/cli.ts",
     "predeploy": "npm run bundle-blueprint",
     "deploy": "tsx src/deploy.ts",
+    "prerelease": "npm run --silent bundle-blueprint >/dev/null",
+    "release": "tsx src/release.ts",
     "pretest": "npm run bundle-blueprint",
     "test": "vitest run --passWithNoTests"
   },

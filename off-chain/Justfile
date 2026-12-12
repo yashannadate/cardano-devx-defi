@@ -14,7 +14,7 @@
 #`--no-fund --no-audit --loglevel=error` trims npm's noise when it does run.
 # Delete node_modules (or `just clean`) to force a fresh install.
 _install:
-    @if [ ! -d node_modules ] || [ package.json -nt node_modules ]; then npm install --no-fund --no-audit --loglevel=error; fi
+    @if [ ! -d node_modules ] || [ package.json -nt node_modules ]; then npm install --no-fund --no-audit --loglevel=error >&2 && touch -c node_modules; fi
 
 # Build the importable library into dist/ (JS + type declarations).
 build: _install
@@ -42,6 +42,10 @@ redeem txhash: _install
 # script addresses, policy IDs, and transaction hashes.
 deploy *args: _install
     npm run --silent deploy -- {{args}}
+
+# Release a Preprod grant stream using deployments/preprod.json and off-chain/.env.local.
+release beneficiary ada duration_minutes *flags: _install
+    @npm run --silent release -- {{beneficiary}} {{ada}} {{duration_minutes}} {{flags}}
 
 clean:
     @rm -rf node_modules dist
