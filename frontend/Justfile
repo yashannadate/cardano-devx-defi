@@ -1,0 +1,18 @@
+# Frontend component (Vite + React + local Preprod Blockfrost proxy)
+# Part of cardano-devx-defi (OuroGrants)
+
+_install:
+    @if [ ! -d node_modules ] || [ package.json -nt node_modules ]; then npm install --no-fund --no-audit --loglevel=error; fi
+
+build: _install
+    @npm run --silent build
+
+test: _install
+    @npm run --silent test
+
+dev: _install
+    @npm run --silent build:client
+    npm run --silent start
+
+clean:
+    @rm -rf node_modules dist
