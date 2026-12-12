@@ -25,9 +25,15 @@ import {
   computeNextPeriodState,
   computeReleaseValidityWindow,
   createTreasury,
+  DEFAULT_VESTING_MIN_LOVELACE,
   getChainTip,
+  MAX_BATCH_STREAMS,
+  milestoneTrancheSpecs,
+  payrollRunSpecs,
   recoverStream,
   recoverStreamParts,
+  releaseBatch,
+  releaseBatchParts,
   releaseStream,
   releaseStreamParts,
   subtractLovelaceFromAssets,
@@ -548,5 +554,262 @@ function collectMetrics(
       expect(report.transactions.claimStream.txHash).toMatch(/^[0-9a-f]{64}$/);
       expect(report.demoStream.remainingVestingUtxo).not.toBeNull();
     }, 180_000);
+
+    it("supports batch releases (multi-recipient + tranches), on-chain rejections, and N-size metrics", async () => {
+      const provider = new YaciProvider(indexerUrl, adminUrl);
+      const protocolParams = await provider.fetchProtocolParameters();
+      const network = await resolveNetwork(
+        {
+          network: "preview",
+          networkId: NETWORK_ID,
+          provider: { kind: "yaci", url: indexerUrl, adminUrl },
+          mnemonic: [],
+        },
+        provider,
+      );
+      const txBuilder = new TxBuilder({ network, provider });
+
+      const admin = await createFundedAccount(provider, ["10", "10000"]);
+      const locker = await createSignerAccount(provider);
+      const member1 = await createFundedAccount(provider, ["10", "10000"]);
+      const member2 = await createSignerAccount(provider);
+      const member3 = await createSignerAccount(provider);
+      const alice = await createFundedAccount(provider, ["10", "50"]);
+      const bob = await createSignerAccount(provider);
+
+      const intervalMs = 300_000;
+      const maxPeriodSpend = 80n * ADA;
+      const maxRelease = 25n * ADA;
+      const minDurationMs = 10_000;
+      const minGraceMs = 4_000;
+      const initialDepositLovelace = 80n * ADA;
+
+      const created = await createTreasury({
+        provider,
+        network,
+        payer: admin.wallet,
+        adminWallet: admin.wallet,
+        admin: { kind: "key", hash: admin.keyHash },
+        locker: { kind: "key", hash: locker.keyHash },
+        members: [member1.keyHash, member2.keyHash, member3.keyHash],
+        threshold: 2,
+        intervalMs,
+        maxPeriodSpend,
+        maxRelease,
+        minDurationMs,
+        minGraceMs,
+        initialDepositLovelace,
+        networkId: NETWORK_ID,
+      });
+      let treasury = created.treasury;
+
+      // (a) Release 3 streams (two recipients, one with two tranches) in one tx.
+      const preBatchTip = await getChainTip(provider, txBuilder);
+      const startBase = preBatchTip.timeMs + 25_000;
+      const specs3 = [
+        ...payrollRunSpecs({
+          recipients: [{ beneficiary: { kind: "key", hash: alice.keyHash }, amountLovelace: 3n * ADA }],
+          startTime: startBase,
+          durationMs: 15_000,
+          graceMs: 5_000,
+        }),
+        ...milestoneTrancheSpecs({
+          beneficiary: { kind: "key", hash: bob.keyHash },
+          tranches: [
+            { amountLovelace: 2n * ADA, startTime: startBase, durationMs: 12_000 },
+            {
+              amountLovelace: 4n * ADA,
+              startTime: startBase + 5_000,
+              durationMs: 18_000,
+            },
+          ],
+          graceMs: 5_000,
+        }),
+      ];
+      const expectedTotal3 = 9n * ADA;
+      const walletAdaBefore = lovelaceInAssets(treasury.walletUtxo.output.amount);
+
+      const batch3 = await releaseBatch({
+        provider,
+        network,
+        payer: member1.wallet,
+        treasury,
+        coSignerWallets: [member1.wallet, member2.wallet],
+        signerKeyHashes: [member1.keyHash, member2.keyHash],
+        streams: specs3,
+        ttlMs: 8_000,
+        minRemainingInPeriodMs: 60_000,
+      });
+      collectMetrics("batch.release (N=3 live)", batch3.built, protocolParams);
+
+      treasury = batch3.treasury;
+      expect(batch3.totalAmountLovelace).toBe(expectedTotal3);
+      expect(lovelaceInAssets(treasury.walletUtxo.output.amount)).toBe(
+        walletAdaBefore - expectedTotal3,
+      );
+      expect(treasury.periodState.accSpend).toBe(Number(expectedTotal3));
+      expect(batch3.streams).toHaveLength(3);
+      expect(
+        batch3.streams.map((s) => ({
+          beneficiary: s.datum.beneficiary.hash,
+          total: s.datum.vesting[0]?.total,
+          held: lovelaceInAssets(s.vestingUtxo.output.amount),
+          startTime: s.datum.startTime,
+        })),
+      ).toEqual([
+        {
+          beneficiary: alice.keyHash,
+          total: 3n * ADA,
+          held: 3n * ADA,
+          startTime: startBase,
+        },
+        {
+          beneficiary: bob.keyHash,
+          total: 2n * ADA,
+          held: 2n * ADA,
+          startTime: startBase,
+        },
+        {
+          beneficiary: bob.keyHash,
+          total: 4n * ADA,
+          held: 4n * ADA,
+          startTime: startBase + 5_000,
+        },
+      ]);
+
+      // One recipient claims after start
+      const aliceStream = batch3.streams[0]!;
+      await waitForChainTimeMs(
+        provider,
+        aliceStream.datum.startTime + 4_000,
+        txBuilder,
+        { timeoutMs: 60_000 },
+      );
+      const claimedAlice = await claimStream({
+        provider,
+        network,
+        payer: alice.wallet,
+        beneficiaryWallet: alice.wallet,
+        stream: aliceStream,
+      });
+      expect(claimedAlice.txHash).toMatch(/^[0-9a-f]{64}$/);
+
+      // (b) Batch with one backdated stream (enforcePolicyChecks=false) rejected by node; wallet UTxO unchanged.
+      const rejTip = await getChainTip(provider, txBuilder);
+      const rejWin = computeReleaseValidityWindow(
+        txBuilder,
+        rejTip.timeMs,
+        treasury.intervalMs,
+        10_000,
+      );
+      const backdatedBatch = releaseBatchParts({
+        treasury,
+        streams: [
+          {
+            beneficiary: { kind: "key", hash: alice.keyHash },
+            amountLovelace: 2n * ADA,
+            startTime: rejWin.validUntil + 5_000,
+            durationMs: 12_000,
+            graceMs: 5_000,
+          },
+          {
+            beneficiary: { kind: "key", hash: bob.keyHash },
+            amountLovelace: 2n * ADA,
+            startTime: rejWin.validUntil - 2_000, // backdated!
+            durationMs: 12_000,
+            graceMs: 5_000,
+          },
+        ],
+        signerKeyHashes: [member1.keyHash, member2.keyHash],
+        validFrom: rejWin.validFrom,
+        validUntil: rejWin.validUntil,
+        periodEnd: rejWin.periodEnd,
+        enforcePolicyChecks: false,
+      });
+      await expect(
+        txBuilder.build(backdatedBatch.parts, { payer: member1.wallet }),
+      ).rejects.toThrow();
+
+      // Verify wallet UTxO on chain is unchanged after rejection
+      const walletUtxosAfterBackdate = await provider.fetchAddressUTxOs(
+        treasury.addresses.walletAddress,
+      );
+      const liveWallet = walletUtxosAfterBackdate.find((u) =>
+        u.output.amount.some(
+          (a) =>
+            a.unit === treasury.hashes.walletHash + treasury.walletTokenName,
+        ),
+      );
+      expect(liveWallet?.input).toEqual(treasury.walletUtxo.input);
+
+      // (c) Batch above maxRelease (enforcePolicyChecks=false) rejected.
+      const overMaxBatch = releaseBatchParts({
+        treasury,
+        streams: [
+          {
+            beneficiary: { kind: "key", hash: alice.keyHash },
+            amountLovelace: 14n * ADA,
+            durationMs: 12_000,
+            graceMs: 5_000,
+          },
+          {
+            beneficiary: { kind: "key", hash: bob.keyHash },
+            amountLovelace: 14n * ADA, // total 28 ADA > maxRelease 25 ADA
+            durationMs: 12_000,
+            graceMs: 5_000,
+          },
+        ],
+        signerKeyHashes: [member1.keyHash, member2.keyHash],
+        validFrom: rejWin.validFrom,
+        validUntil: rejWin.validUntil,
+        periodEnd: rejWin.periodEnd,
+        enforcePolicyChecks: false,
+      });
+      await expect(
+        txBuilder.build(overMaxBatch.parts, { payer: member1.wallet }),
+      ).rejects.toThrow();
+
+      // (d) Build & sign N = 3, 5, 8 and MAX_BATCH_STREAMS; print [tx-metrics]
+      const counts = Array.from(new Set([3, 5, 8, MAX_BATCH_STREAMS]));
+      for (const n of counts) {
+        const specs = Array.from({ length: n }, (_, idx) => ({
+          beneficiary: {
+            kind: "key" as const,
+            hash: idx % 2 === 0 ? alice.keyHash : bob.keyHash,
+          },
+          amountLovelace: DEFAULT_VESTING_MIN_LOVELACE,
+          startTime: rejWin.validUntil + 5_000,
+          durationMs: 12_000,
+          graceMs: 5_000,
+        }));
+        const builtParts = releaseBatchParts({
+          treasury,
+          streams: specs,
+          signerKeyHashes: [member1.keyHash, member2.keyHash],
+          validFrom: rejWin.validFrom,
+          validUntil: rejWin.validUntil,
+          periodEnd: rejWin.periodEnd,
+        });
+        const builtN = await txBuilder.build(builtParts.parts, {
+          payer: member1.wallet,
+        });
+        await builtN.sign({
+          signers: [member1.wallet, member2.wallet],
+          partial: false,
+        });
+        const metricsN = collectMetrics(
+          `batch.release (N=${n})`,
+          builtN,
+          protocolParams,
+        );
+        expect(metricsN.sizeBytes).toBeLessThanOrEqual(14_500);
+        expect(
+          Number(metricsN.totalMem) / Number(metricsN.maxTxExMem),
+        ).toBeLessThanOrEqual(0.6);
+        expect(
+          Number(metricsN.totalSteps) / Number(metricsN.maxTxExSteps),
+        ).toBeLessThanOrEqual(0.6);
+      }
+    }, 240_000);
   },
 );

@@ -13,15 +13,20 @@ import {
   claimStreamParts,
   computeRecoveryValidFrom,
   computeReleaseValidityWindow,
+  DEFAULT_VESTING_MIN_LOVELACE,
   DEFAULT_WALLET_TOKEN_NAME,
   deriveTreasuryScripts,
   earliestRecoverySlotStart,
   getStreamGuardCode,
   hasOuroGrantsBlueprint,
   launchTreasurySettingsParts,
+  MAX_BATCH_STREAMS,
+  milestoneTrancheSpecs,
   mintTreasuryWalletParts,
+  payrollRunSpecs,
   publishReferenceScriptsParts,
   recoverStreamParts,
+  releaseBatchParts,
   releaseStreamParts,
   streamGuardScript,
   unspendableReferenceAddress,
@@ -349,6 +354,228 @@ describe("OuroGrants off-chain unit tests", () => {
           referenceScripts,
         }).length,
       ).toBeGreaterThan(0);
+
+      // --- Batch release unit tests (no devnet) ---
+      const largeTreasury = {
+        ...treasurySlice,
+        walletUtxo: {
+          ...walletUtxo,
+          output: {
+            ...walletUtxo.output,
+            amount: [
+              { unit: "lovelace", quantity: "100000000" },
+              walletUtxo.output.amount[1]!,
+            ],
+          },
+        },
+        maxRelease: 30_000_000n,
+        maxPeriodSpend: 50_000_000n,
+      };
+      const CRED_D: Credential = { kind: "key", hash: "44".repeat(28) };
+      const SCRIPT_CRED: Credential = { kind: "script", hash: "55".repeat(28) };
+
+      // Repeated beneficiary allowed (via payrollRunSpecs & milestoneTrancheSpecs)
+      const payroll = payrollRunSpecs({
+        recipients: [
+          { beneficiary: BENEFICIARY_CRED, amountLovelace: 2_000_000n },
+          { beneficiary: BENEFICIARY_CRED, amountLovelace: 3_000_000n },
+          { beneficiary: CRED_D, amountLovelace: 4_000_000n },
+        ],
+        startTime: validUntil + 5_000,
+        durationMs: 12_000,
+        graceMs: 6_000,
+      });
+      const batchOk = releaseBatchParts({
+        treasury: largeTreasury,
+        streams: payroll,
+        signerKeyHashes: [HASH_A, HASH_B],
+        validFrom,
+        validUntil,
+        periodEnd,
+        referenceScripts,
+      });
+      expect(batchOk.vestingDatums).toHaveLength(3);
+      expect(batchOk.totalAmountLovelace).toBe(9_000_000n);
+      expect(batchOk.nextPeriodState).toEqual({
+        period: periodEnd,
+        accSpend: 9_000_000,
+      });
+
+      const tranchesOk = milestoneTrancheSpecs({
+        beneficiary: BENEFICIARY_CRED,
+        tranches: [
+          { amountLovelace: 2_000_000n, startTime: validUntil, durationMs: 10_000 },
+          {
+            amountLovelace: 3_000_000n,
+            startTime: validUntil + 10_000,
+            durationMs: 15_000,
+          },
+        ],
+        graceMs: 5_000,
+      });
+      expect(
+        releaseBatchParts({
+          treasury: largeTreasury,
+          streams: tranchesOk,
+          signerKeyHashes: [HASH_A, HASH_B],
+          validFrom,
+          validUntil,
+          periodEnd,
+        }).totalAmountLovelace,
+      ).toBe(5_000_000n);
+
+      // Out-of-order milestone tranches rejected
+      expect(() =>
+        milestoneTrancheSpecs({
+          beneficiary: BENEFICIARY_CRED,
+          tranches: [
+            {
+              amountLovelace: 2_000_000n,
+              startTime: validUntil + 20_000,
+              durationMs: 10_000,
+            },
+            {
+              amountLovelace: 2_000_000n,
+              startTime: validUntil + 5_000,
+              durationMs: 10_000,
+            },
+          ],
+          graceMs: 5_000,
+        }),
+      ).toThrow(/startTime order/i);
+
+      // Empty batch rejected
+      expect(() =>
+        releaseBatchParts({
+          treasury: largeTreasury,
+          streams: [],
+          signerKeyHashes: [HASH_A, HASH_B],
+          validFrom,
+          validUntil,
+          periodEnd,
+        }),
+      ).toThrow(/between 1 and/);
+
+      // N above MAX_BATCH_STREAMS rejected
+      expect(() =>
+        releaseBatchParts({
+          treasury: largeTreasury,
+          streams: Array.from({ length: MAX_BATCH_STREAMS + 1 }, () => ({
+            beneficiary: BENEFICIARY_CRED,
+            amountLovelace: DEFAULT_VESTING_MIN_LOVELACE,
+            durationMs: 10_000,
+            graceMs: 5_000,
+          })),
+          signerKeyHashes: [HASH_A, HASH_B],
+          validFrom,
+          validUntil,
+          periodEnd,
+        }),
+      ).toThrow(/between 1 and/);
+
+      // Zero and negative amounts rejected
+      for (const badAmount of [0n, -1_000_000n]) {
+        expect(() =>
+          releaseBatchParts({
+            treasury: largeTreasury,
+            streams: [
+              {
+                beneficiary: BENEFICIARY_CRED,
+                amountLovelace: badAmount,
+                durationMs: 10_000,
+                graceMs: 5_000,
+              },
+            ],
+            signerKeyHashes: [HASH_A, HASH_B],
+            validFrom,
+            validUntil,
+            periodEnd,
+          }),
+        ).toThrow(/positive/i);
+      }
+
+      // Amount below DEFAULT_VESTING_MIN_LOVELACE rejected
+      expect(() =>
+        releaseBatchParts({
+          treasury: largeTreasury,
+          streams: [
+            {
+              beneficiary: BENEFICIARY_CRED,
+              amountLovelace: DEFAULT_VESTING_MIN_LOVELACE - 1n,
+              durationMs: 10_000,
+              graceMs: 5_000,
+            },
+          ],
+          signerKeyHashes: [HASH_A, HASH_B],
+          validFrom,
+          validUntil,
+          periodEnd,
+        }),
+      ).toThrow(/below minimum/i);
+
+      // Script beneficiary rejected
+      expect(() =>
+        releaseBatchParts({
+          treasury: largeTreasury,
+          streams: [
+            {
+              beneficiary: SCRIPT_CRED,
+              amountLovelace: 2_000_000n,
+              durationMs: 10_000,
+              graceMs: 5_000,
+            },
+          ],
+          signerKeyHashes: [HASH_A, HASH_B],
+          validFrom,
+          validUntil,
+          periodEnd,
+        }),
+      ).toThrow(/key credential/i);
+
+      // Total above maxRelease rejected
+      expect(() =>
+        releaseBatchParts({
+          treasury: largeTreasury,
+          streams: [
+            {
+              beneficiary: BENEFICIARY_CRED,
+              amountLovelace: 16_000_000n,
+              durationMs: 10_000,
+              graceMs: 5_000,
+            },
+            {
+              beneficiary: CRED_D,
+              amountLovelace: 16_000_000n,
+              durationMs: 10_000,
+              graceMs: 5_000,
+            },
+          ],
+          signerKeyHashes: [HASH_A, HASH_B],
+          validFrom,
+          validUntil,
+          periodEnd,
+        }),
+      ).toThrow(/exceeds maxRelease/i);
+
+      // Start before validUntil rejected
+      expect(() =>
+        releaseBatchParts({
+          treasury: largeTreasury,
+          streams: [
+            {
+              beneficiary: BENEFICIARY_CRED,
+              amountLovelace: 2_000_000n,
+              startTime: validUntil - 1,
+              durationMs: 10_000,
+              graceMs: 5_000,
+            },
+          ],
+          signerKeyHashes: [HASH_A, HASH_B],
+          validFrom,
+          validUntil,
+          periodEnd,
+        }),
+      ).toThrow(/validity upper bound/);
     },
   );
 });
