@@ -62,6 +62,7 @@ import {
   validity,
   withdrawal,
 } from "@meshsdk/core";
+import { toPlutusData } from "@meshsdk/core-cst";
 
 import {
   type Blueprint,
@@ -80,6 +81,7 @@ export const DEFAULT_VESTING_MIN_LOVELACE = 1_500_000n;
 export const DEFAULT_SETTINGS_APPLY_DELAY_MS = 4_000;
 export const DEFAULT_RELEASE_TTL_MS = 20_000;
 export const STREAM_GUARD_VALIDATOR_SUFFIX = "stream_guard.withdraw";
+export const MAX_BATCH_STREAMS = 10;
 
 export type TreasuryPayer = MeshFormatWallet & Signer;
 
@@ -300,6 +302,85 @@ export interface ReleaseStreamOptions extends ProviderBundle {
 export interface ReleaseStreamResult {
   treasury: TreasuryState;
   stream: VestingStreamRecord;
+  txHash: string;
+  built: BuiltTx;
+  nextPeriodState: SpendingPeriodState;
+  nextWalletDatum: WalletDatum;
+}
+
+export type BatchStreamSpec = {
+  beneficiary: Credential;
+  amountLovelace: bigint;
+  startTime?: number;
+  durationMs: number;
+  graceMs: number;
+};
+
+export interface PayrollRecipientSpec {
+  beneficiary: Credential;
+  amountLovelace: bigint;
+}
+
+export interface PayrollRunParams {
+  recipients: PayrollRecipientSpec[];
+  startTime?: number;
+  durationMs: number;
+  graceMs: number;
+}
+
+export interface MilestoneTrancheInput {
+  amountLovelace: bigint;
+  startTime: number;
+  durationMs: number;
+}
+
+export interface MilestoneTrancheParams {
+  beneficiary: Credential;
+  tranches: MilestoneTrancheInput[];
+  graceMs: number;
+}
+
+export interface ReleaseBatchPartsParams {
+  treasury: ReleaseStreamPartsParams["treasury"];
+  streams: BatchStreamSpec[];
+  signerKeyHashes: string[];
+  validFrom: number;
+  validUntil: number;
+  periodEnd: number;
+  minVestingLovelace?: bigint;
+  referenceScripts?: TreasuryReferenceUtxos;
+  /**
+   * When false, skips client-side policy guards so tests can construct
+   * violating transactions to verify on-chain rejection. Defaults to true.
+   */
+  enforcePolicyChecks?: boolean;
+}
+
+export interface ReleaseBatchPartsResult {
+  parts: PartEntry[];
+  vestingDatums: VestingDatum[];
+  totalAmountLovelace: bigint;
+  nextPeriodState: SpendingPeriodState;
+  nextWalletDatum: WalletDatum;
+}
+
+export interface ReleaseBatchOptions extends ProviderBundle {
+  payer: TreasuryPayer;
+  treasury: TreasuryState;
+  coSignerWallets: Signer[];
+  signerKeyHashes: string[];
+  streams: BatchStreamSpec[];
+  minVestingLovelace?: bigint;
+  ttlMs?: number;
+  minRemainingInPeriodMs?: number;
+  referenceScripts?: TreasuryReferenceUtxos;
+  enforcePolicyChecks?: boolean;
+}
+
+export interface ReleaseBatchResult {
+  treasury: TreasuryState;
+  streams: VestingStreamRecord[];
+  totalAmountLovelace: bigint;
   txHash: string;
   built: BuiltTx;
   nextPeriodState: SpendingPeriodState;
@@ -632,6 +713,141 @@ export function computeNextPeriodState(
   };
 }
 
+export function payrollRunSpecs(params: PayrollRunParams): BatchStreamSpec[] {
+  return params.recipients.map((recipient) => ({
+    beneficiary: recipient.beneficiary,
+    amountLovelace: recipient.amountLovelace,
+    startTime: params.startTime,
+    durationMs: params.durationMs,
+    graceMs: params.graceMs,
+  }));
+}
+
+export function milestoneTrancheSpecs(
+  params: MilestoneTrancheParams,
+): BatchStreamSpec[] {
+  return params.tranches.map((tranche, index) => {
+    if (!Number.isFinite(tranche.startTime)) {
+      throw new Error(
+        `Milestone tranche at index ${index} has invalid startTime`,
+      );
+    }
+    if (index > 0 && tranche.startTime < params.tranches[index - 1]!.startTime) {
+      throw new Error(
+        `Milestone tranches must be in ascending startTime order (tranche ${index} startTime ${tranche.startTime} < previous ${params.tranches[index - 1]!.startTime})`,
+      );
+    }
+    return {
+      beneficiary: params.beneficiary,
+      amountLovelace: tranche.amountLovelace,
+      startTime: tranche.startTime,
+      durationMs: tranche.durationMs,
+      graceMs: params.graceMs,
+    };
+  });
+}
+
+function assertTreasurySpendersRegistered(
+  treasury: ReleaseStreamPartsParams["treasury"],
+): void {
+  const hasPeriodLimit = treasury.walletDatum.spenders.some(
+    (s) => s.scriptHash === treasury.hashes.periodLimitHash,
+  );
+  const hasStreamGuard = treasury.walletDatum.spenders.some(
+    (s) => s.scriptHash === treasury.hashes.streamGuardHash,
+  );
+  if (!hasPeriodLimit || !hasStreamGuard) {
+    throw new Error(
+      "Wallet datum must register both lovelace_spending_period_limit and stream_guard",
+    );
+  }
+}
+
+function buildUpdatedWalletDatum(
+  treasury: ReleaseStreamPartsParams["treasury"],
+  periodEnd: number,
+  totalSpendLovelace: bigint,
+  enforce: boolean,
+): { nextPeriodState: SpendingPeriodState; nextWalletDatum: WalletDatum } {
+  const nextPeriodState = computeNextPeriodState(
+    treasury.periodState,
+    periodEnd,
+    totalSpendLovelace,
+  );
+  if (enforce && BigInt(nextPeriodState.accSpend) > treasury.maxPeriodSpend) {
+    throw new Error(
+      `Cumulative period spend ${nextPeriodState.accSpend} would exceed maxPeriodSpend ${treasury.maxPeriodSpend}`,
+    );
+  }
+  const nextWalletDatum: WalletDatum = {
+    spenders: treasury.walletDatum.spenders.map((entry) =>
+      entry.scriptHash === treasury.hashes.periodLimitHash
+        ? {
+            scriptHash: entry.scriptHash,
+            data: spendingPeriodStateToData(nextPeriodState),
+          }
+        : entry,
+    ),
+    depositors: treasury.walletDatum.depositors,
+  };
+  return { nextPeriodState, nextWalletDatum };
+}
+
+function assembleTreasurySpendParts(p: {
+  treasury: ReleaseStreamPartsParams["treasury"];
+  signerKeyHashes: string[];
+  validFrom: number;
+  validUntil: number;
+  vestingDatums: VestingDatum[];
+  totalAmountLovelace: bigint;
+  nextWalletDatum: WalletDatum;
+  minVestingLovelace: bigint;
+  referenceScripts?: TreasuryReferenceUtxos;
+}): PartEntry[] {
+  return [
+    p.signerKeyHashes.map((keyHash) => guard.pubKey({ keyHash })),
+    buildSpenderWithdrawalParts([
+      {
+        script: p.treasury.scripts.periodLimit,
+        refUtxo: p.referenceScripts?.periodLimit,
+      },
+      {
+        script: p.treasury.scripts.streamGuard,
+        refUtxo: p.referenceScripts?.streamGuard,
+      },
+    ]),
+    validity({ from: p.validFrom, until: p.validUntil }),
+    spend.plutus({
+      utxo: p.treasury.walletUtxo,
+      script: toPlutusScriptInput(
+        p.treasury.scripts.wallet,
+        p.referenceScripts?.wallet,
+      ),
+      redeemer: { data: walletSpendRedeemer() },
+    }),
+    referenceInput({ utxo: p.treasury.settingsUtxo }),
+    ...p.vestingDatums.map((datum) =>
+      lockParts({
+        datum,
+        lockAssets: [
+          { unit: "lovelace", quantity: datum.vesting[0]!.total.toString() },
+        ],
+        networkId: p.treasury.networkId,
+        minUtxoLovelace: p.minVestingLovelace,
+      }),
+    ),
+    output({
+      label: "wallet",
+      address: p.treasury.walletUtxo.output.address,
+      value: subtractLovelaceFromAssets(
+        p.treasury.walletUtxo.output.amount,
+        p.totalAmountLovelace,
+      ),
+      datum: { type: "inline", data: walletDatumToData(p.nextWalletDatum) },
+    }),
+  ];
+}
+
 export function releaseStreamParts(p: ReleaseStreamPartsParams): {
   parts: PartEntry[];
   vestingDatum: VestingDatum;
@@ -667,40 +883,13 @@ export function releaseStreamParts(p: ReleaseStreamPartsParams): {
   const endTime = startTime + p.durationMs;
   const recoveryTime = endTime + p.graceMs;
 
-  const hasPeriodLimit = p.treasury.walletDatum.spenders.some(
-    (s) => s.scriptHash === p.treasury.hashes.periodLimitHash,
-  );
-  const hasStreamGuard = p.treasury.walletDatum.spenders.some(
-    (s) => s.scriptHash === p.treasury.hashes.streamGuardHash,
-  );
-  if (!hasPeriodLimit || !hasStreamGuard) {
-    throw new Error(
-      "Wallet datum must register both lovelace_spending_period_limit and stream_guard",
-    );
-  }
-
-  const nextPeriodState = computeNextPeriodState(
-    p.treasury.periodState,
+  assertTreasurySpendersRegistered(p.treasury);
+  const { nextPeriodState, nextWalletDatum } = buildUpdatedWalletDatum(
+    p.treasury,
     p.periodEnd,
     p.amountLovelace,
+    enforce,
   );
-  if (enforce && BigInt(nextPeriodState.accSpend) > p.treasury.maxPeriodSpend) {
-    throw new Error(
-      `Cumulative period spend ${nextPeriodState.accSpend} would exceed maxPeriodSpend ${p.treasury.maxPeriodSpend}`,
-    );
-  }
-
-  const nextWalletDatum: WalletDatum = {
-    spenders: p.treasury.walletDatum.spenders.map((entry) =>
-      entry.scriptHash === p.treasury.hashes.periodLimitHash
-        ? {
-            scriptHash: entry.scriptHash,
-            data: spendingPeriodStateToData(nextPeriodState),
-          }
-        : entry,
-    ),
-    depositors: p.treasury.walletDatum.depositors,
-  };
 
   const vestingDatum: VestingDatum = {
     beneficiary: p.beneficiary,
@@ -711,48 +900,121 @@ export function releaseStreamParts(p: ReleaseStreamPartsParams): {
     recoveryTime,
   };
 
-  const parts: PartEntry[] = [
-    p.signerKeyHashes.map((keyHash) => guard.pubKey({ keyHash })),
-    buildSpenderWithdrawalParts(
-      [
-        {
-          script: p.treasury.scripts.periodLimit,
-          refUtxo: p.referenceScripts?.periodLimit,
-        },
-        {
-          script: p.treasury.scripts.streamGuard,
-          refUtxo: p.referenceScripts?.streamGuard,
-        },
-      ],
-    ),
-    validity({ from: p.validFrom, until: p.validUntil }),
-    spend.plutus({
-      utxo: p.treasury.walletUtxo,
-      script: toPlutusScriptInput(
-        p.treasury.scripts.wallet,
-        p.referenceScripts?.wallet,
-      ),
-      redeemer: { data: walletSpendRedeemer() },
-    }),
-    referenceInput({ utxo: p.treasury.settingsUtxo }),
-    lockParts({
-      datum: vestingDatum,
-      lockAssets: [{ unit: "lovelace", quantity: p.amountLovelace.toString() }],
-      networkId: p.treasury.networkId,
-      minUtxoLovelace: p.minVestingLovelace ?? DEFAULT_VESTING_MIN_LOVELACE,
-    }),
-    output({
-      label: "wallet",
-      address: p.treasury.walletUtxo.output.address,
-      value: subtractLovelaceFromAssets(
-        p.treasury.walletUtxo.output.amount,
-        p.amountLovelace,
-      ),
-      datum: { type: "inline", data: walletDatumToData(nextWalletDatum) },
-    }),
-  ];
+  const parts = assembleTreasurySpendParts({
+    treasury: p.treasury,
+    signerKeyHashes: p.signerKeyHashes,
+    validFrom: p.validFrom,
+    validUntil: p.validUntil,
+    vestingDatums: [vestingDatum],
+    totalAmountLovelace: p.amountLovelace,
+    nextWalletDatum,
+    minVestingLovelace: p.minVestingLovelace ?? DEFAULT_VESTING_MIN_LOVELACE,
+    referenceScripts: p.referenceScripts,
+  });
 
   return { parts, vestingDatum, nextPeriodState, nextWalletDatum };
+}
+
+export function releaseBatchParts(
+  p: ReleaseBatchPartsParams,
+): ReleaseBatchPartsResult {
+  const enforce = p.enforcePolicyChecks ?? true;
+  const minVesting = p.minVestingLovelace ?? DEFAULT_VESTING_MIN_LOVELACE;
+
+  if (enforce && (p.streams.length < 1 || p.streams.length > MAX_BATCH_STREAMS)) {
+    throw new Error(
+      `Batch stream count ${p.streams.length} must be between 1 and ${MAX_BATCH_STREAMS}`,
+    );
+  }
+  if (p.streams.length === 0) {
+    throw new Error("Batch release requires at least 1 stream");
+  }
+
+  assertTreasurySpendersRegistered(p.treasury);
+
+  let totalAmountLovelace = 0n;
+  const vestingDatums: VestingDatum[] = [];
+
+  for (let i = 0; i < p.streams.length; i++) {
+    const spec = p.streams[i]!;
+    if (spec.amountLovelace <= 0n) {
+      throw new Error(`Stream ${i} amountLovelace must be positive`);
+    }
+    if (enforce) {
+      if (spec.beneficiary.kind !== "key") {
+        throw new Error(
+          `Stream ${i} beneficiary must be a key credential (script beneficiaries are not allowed in batch releases)`,
+        );
+      }
+      if (spec.amountLovelace < minVesting) {
+        throw new Error(
+          `Stream ${i} amount ${spec.amountLovelace} is below minimum ${minVesting} lovelace`,
+        );
+      }
+      if (spec.durationMs < p.treasury.minDurationMs) {
+        throw new Error(
+          `Stream ${i} duration ${spec.durationMs}ms is below minDuration ${p.treasury.minDurationMs}ms`,
+        );
+      }
+      if (spec.graceMs < p.treasury.minGraceMs) {
+        throw new Error(
+          `Stream ${i} recovery grace ${spec.graceMs}ms is below minGrace ${p.treasury.minGraceMs}ms`,
+        );
+      }
+    }
+
+    const startTime = spec.startTime ?? p.validUntil;
+    if (enforce && startTime < p.validUntil) {
+      throw new Error(
+        `Stream ${i} startTime (${startTime}) must be >= validity upper bound (${p.validUntil})`,
+      );
+    }
+    const endTime = startTime + spec.durationMs;
+    const recoveryTime = endTime + spec.graceMs;
+
+    totalAmountLovelace += spec.amountLovelace;
+    vestingDatums.push({
+      beneficiary: spec.beneficiary,
+      locker: p.treasury.locker,
+      vesting: [{ policyId: "", assetName: "", total: spec.amountLovelace }],
+      startTime,
+      endTime,
+      recoveryTime,
+    });
+  }
+
+  if (enforce && totalAmountLovelace > p.treasury.maxRelease) {
+    throw new Error(
+      `Batch total ${totalAmountLovelace} exceeds maxRelease ${p.treasury.maxRelease}`,
+    );
+  }
+
+  const { nextPeriodState, nextWalletDatum } = buildUpdatedWalletDatum(
+    p.treasury,
+    p.periodEnd,
+    totalAmountLovelace,
+    enforce,
+  );
+
+  const parts = assembleTreasurySpendParts({
+    treasury: p.treasury,
+    signerKeyHashes: p.signerKeyHashes,
+    validFrom: p.validFrom,
+    validUntil: p.validUntil,
+    vestingDatums,
+    totalAmountLovelace,
+    nextWalletDatum,
+    minVestingLovelace: minVesting,
+    referenceScripts: p.referenceScripts,
+  });
+
+  return {
+    parts,
+    vestingDatums,
+    totalAmountLovelace,
+    nextPeriodState,
+    nextWalletDatum,
+  };
 }
 
 export function unspendableReferenceAddress(networkId: 0 | 1 = 0): string {
@@ -1400,6 +1662,74 @@ export async function depositToTreasury(
   };
 }
 
+async function resolveTreasuryReleaseWindow(opts: {
+  provider: IFetcher;
+  txBuilder: TxBuilder;
+  intervalMs: number;
+  ttlMs?: number;
+  minRemainingInPeriodMs?: number;
+  pollOpts: { timeoutMs?: number; pollIntervalMs?: number };
+}): Promise<ReleaseValidityWindow> {
+  const ttlMs = opts.ttlMs ?? DEFAULT_RELEASE_TTL_MS;
+  const minRemaining =
+    opts.minRemainingInPeriodMs ??
+    Math.min(5_000, Math.floor(opts.intervalMs / 4));
+
+  let tip = await getChainTip(opts.provider, opts.txBuilder);
+  const candidateFrom = slotStart(opts.txBuilder, tip.timeMs);
+  const candidatePeriodEnd =
+    (Math.floor(candidateFrom / opts.intervalMs) + 1) * opts.intervalMs;
+  if (candidatePeriodEnd - candidateFrom < minRemaining) {
+    tip = await waitForChainTimeMs(
+      opts.provider,
+      candidatePeriodEnd,
+      opts.txBuilder,
+      opts.pollOpts,
+    );
+  }
+
+  return computeReleaseValidityWindow(
+    opts.txBuilder,
+    tip.timeMs,
+    opts.intervalMs,
+    ttlMs,
+  );
+}
+
+function matchVestingOutputsInOrder(
+  txHash: string,
+  vestingOutputs: UTxO[],
+  vestingDatums: VestingDatum[],
+): VestingStreamRecord[] {
+  const sorted = [...vestingOutputs].sort(
+    (a, b) => a.input.outputIndex - b.input.outputIndex,
+  );
+  const used = new Set<number>();
+
+  return vestingDatums.map((datum) => {
+    const expectedCbor = toPlutusData(vestingDatumToData(datum))
+      .toCbor()
+      .toString()
+      .toLowerCase();
+
+    let match = sorted.find(
+      (u) =>
+        !used.has(u.input.outputIndex) &&
+        u.output.plutusData?.toLowerCase() === expectedCbor,
+    );
+    if (!match) {
+      match = sorted.find((u) => !used.has(u.input.outputIndex));
+    }
+    if (!match) {
+      throw new Error(
+        `Missing confirmed linear vesting UTxO for stream starting at ${datum.startTime}`,
+      );
+    }
+    used.add(match.input.outputIndex);
+    return { txHash, vestingUtxo: match, datum };
+  });
+}
+
 export async function releaseStream(
   opts: ReleaseStreamOptions,
 ): Promise<ReleaseStreamResult> {
@@ -1408,31 +1738,15 @@ export async function releaseStream(
     timeoutMs: opts.confirmTimeoutMs,
     pollIntervalMs: opts.pollIntervalMs,
   };
-  const ttlMs = opts.ttlMs ?? DEFAULT_RELEASE_TTL_MS;
-  const minRemaining =
-    opts.minRemainingInPeriodMs ??
-    Math.min(5_000, Math.floor(opts.treasury.intervalMs / 4));
-
-  let tip = await getChainTip(opts.provider, txBuilder);
-  const candidateFrom = slotStart(txBuilder, tip.timeMs);
-  const candidatePeriodEnd =
-    (Math.floor(candidateFrom / opts.treasury.intervalMs) + 1) *
-    opts.treasury.intervalMs;
-  if (candidatePeriodEnd - candidateFrom < minRemaining) {
-    tip = await waitForChainTimeMs(
-      opts.provider,
-      candidatePeriodEnd,
+  const { validFrom, validUntil, periodEnd } =
+    await resolveTreasuryReleaseWindow({
+      provider: opts.provider,
       txBuilder,
+      intervalMs: opts.treasury.intervalMs,
+      ttlMs: opts.ttlMs,
+      minRemainingInPeriodMs: opts.minRemainingInPeriodMs,
       pollOpts,
-    );
-  }
-
-  const { validFrom, validUntil, periodEnd } = computeReleaseValidityWindow(
-    txBuilder,
-    tip.timeMs,
-    opts.treasury.intervalMs,
-    ttlMs,
-  );
+    });
 
   const { parts, vestingDatum, nextPeriodState, nextWalletDatum } =
     releaseStreamParts({
@@ -1487,6 +1801,90 @@ export async function releaseStream(
       vestingUtxo,
       datum: vestingDatum,
     },
+    txHash: built.txHash,
+    built,
+    nextPeriodState,
+    nextWalletDatum,
+  };
+}
+
+export async function releaseBatch(
+  opts: ReleaseBatchOptions,
+): Promise<ReleaseBatchResult> {
+  const txBuilder = createTxBuilder(opts);
+  const pollOpts = {
+    timeoutMs: opts.confirmTimeoutMs,
+    pollIntervalMs: opts.pollIntervalMs,
+  };
+  const { validFrom, validUntil, periodEnd } =
+    await resolveTreasuryReleaseWindow({
+      provider: opts.provider,
+      txBuilder,
+      intervalMs: opts.treasury.intervalMs,
+      ttlMs: opts.ttlMs,
+      minRemainingInPeriodMs: opts.minRemainingInPeriodMs,
+      pollOpts,
+    });
+
+  const {
+    parts,
+    vestingDatums,
+    totalAmountLovelace,
+    nextPeriodState,
+    nextWalletDatum,
+  } = releaseBatchParts({
+    treasury: opts.treasury,
+    streams: opts.streams,
+    signerKeyHashes: opts.signerKeyHashes,
+    validFrom,
+    validUntil,
+    periodEnd,
+    minVestingLovelace: opts.minVestingLovelace,
+    referenceScripts: opts.referenceScripts,
+    enforcePolicyChecks: opts.enforcePolicyChecks,
+  });
+
+  const built = await txBuilder.build(parts, { payer: opts.payer });
+  await built.sign({
+    signers: dedupeSigners([opts.payer, ...opts.coSignerWallets]),
+    partial: false,
+  });
+  await built.submit();
+
+  const outputs = await waitForTxConfirmation(
+    opts.provider,
+    built.txHash,
+    pollOpts,
+  );
+  const nextWalletUtxo = outputs.find(
+    (u) => u.output.address === opts.treasury.addresses.walletAddress,
+  );
+  if (!nextWalletUtxo) {
+    throw new Error("Wallet continuation UTxO not found after batch release");
+  }
+  const vestingOutputs = outputs.filter(
+    (u) => u.output.address === opts.treasury.addresses.vestingAddress,
+  );
+  if (vestingOutputs.length < vestingDatums.length) {
+    throw new Error(
+      `Expected ${vestingDatums.length} linear vesting UTxOs after batch release, found ${vestingOutputs.length}`,
+    );
+  }
+  const streams = matchVestingOutputsInOrder(
+    built.txHash,
+    vestingOutputs,
+    vestingDatums,
+  );
+
+  return {
+    treasury: {
+      ...opts.treasury,
+      walletUtxo: nextWalletUtxo,
+      walletDatum: nextWalletDatum,
+      periodState: nextPeriodState,
+    },
+    streams,
+    totalAmountLovelace,
     txHash: built.txHash,
     built,
     nextPeriodState,
