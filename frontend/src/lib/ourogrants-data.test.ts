@@ -1,0 +1,308 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  classifyProtocolTransaction,
+  computePeriodUsage,
+  computeVestedQuantity,
+  decodeSettingsDatum,
+  decodeVestingDatum,
+  decodeWalletDatum,
+  type DeploymentManifest,
+  filterStreamsByLocker,
+} from "./ourogrants-data.js";
+
+// Verbatim public inline datum hex payloads captured from Preprod txs:
+// - c74d0085... (settings.launch)
+// - d3e7ea09...#0 (release VestingDatum)
+// - d3e7ea09...#1 (release WalletDatum)
+const PREPROD_SETTINGS_DATUM_HEX =
+  "d8799fd8799f9f581ce17e69ff281a734f5f99791c5b674c9f497321e0c19ac658450260cf581c5354249ffa84a4d501a8cd66fa7b721ba450775f068e08b9c51c91e6581c59fd23290a24bf06cdc63c9181133747661419d73d75ed2a4701f0ebff02ffd87a80d87a80ff";
+
+const PREPROD_VESTING_DATUM_HEX =
+  "d8799fd8799f581cc5ad8d114fb97a3abbdce90251957d0b61709441bada19fefde4cd99ffd8799f581ce17e69ff281a734f5f99791c5b674c9f497321e0c19ac658450260cfff9fd8799f40401a004c4b40ffff1b000001a265b10e001b000001a265b2e2c01b000001a265b3cd20ff";
+
+const PREPROD_WALLET_DATUM_HEX =
+  "d8799fa2581c592127e94e495624a47f1ecca30cb689c5b1a92a3b75342b6236d969d8799f1b000001a265d530001a004c4b40ff581c97f91384bfbcebb39893c61ced0b5f20bb0a27f67723abad8ddd354200a0ff";
+
+const MANIFEST: DeploymentManifest = {
+  network: "preprod",
+  networkId: 0,
+  walletTokenName: "57414c4c4554",
+  walletNftUnit:
+    "ab83023009d25a1f790d0eb44d3eaea66f92097bdd1064a2b1bae3bc57414c4c4554",
+  locker: {
+    kind: "key",
+    hash: "e17e69ff281a734f5f99791c5b674c9f497321e0c19ac658450260cf",
+    address:
+      "addr_test1qrshu60l9qd8xn6ln9u3ckm8fj05juepurqe43jcg5pxpnmjky9tncjqakmmda0qx8tjf3cnu6u3xxdgwwdflpk26kcqaxk4h8",
+  },
+  scriptAddresses: {
+    settings: "addr_test1wq5ayc8ka6h78clrp808nezpmxhwd89hd0gamfmrwpzns4gmm0tn3",
+    wallet: "addr_test1wz4cxq3sp8f958mep58tgnf746nxlysf00w3qe9zkxaw80quqcjfl",
+    vesting: "addr_test1wq3dukum8kmu960hemu584wg5mnxwxf3zsege9nkya4ghvg0mmkaq",
+    referenceScriptStore:
+      "addr_test1wpfdc02rkmfyvh5kzzwwwk4kr2l9a8qa3g7feehl3ga022qez7f2d",
+  },
+  scriptHashes: {
+    settings: "29d260f6eeafe3e3e309de79e441d9aee69cb76bd1dda76370453855",
+    wallet: "ab83023009d25a1f790d0eb44d3eaea66f92097bdd1064a2b1bae3bc",
+    vesting: "22de5b9b3db7c2e9f7cef943d5c8a6e667193114328c9676276a8bb1",
+    periodLimit: "592127e94e495624a47f1ecca30cb689c5b1a92a3b75342b6236d969",
+    streamGuard: "97f91384bfbcebb39893c61ced0b5f20bb0a27f67723abad8ddd3542",
+  },
+  policyIds: {
+    settings: "29d260f6eeafe3e3e309de79e441d9aee69cb76bd1dda76370453855",
+    smartWallet: "ab83023009d25a1f790d0eb44d3eaea66f92097bdd1064a2b1bae3bc",
+  },
+  referenceScripts: {
+    settings: {
+      txHash: "5df3069a09affe4d4ecc3b2a10ae76339132494c483df40207dfe60ed88533c4",
+      outputIndex: 0,
+      scriptHash: "29d260f6eeafe3e3e309de79e441d9aee69cb76bd1dda76370453855",
+      address: "addr_test1wpfdc02rkmfyvh5kzzwwwk4kr2l9a8qa3g7feehl3ga022qez7f2d",
+    },
+    wallet: {
+      txHash: "5df3069a09affe4d4ecc3b2a10ae76339132494c483df40207dfe60ed88533c4",
+      outputIndex: 1,
+      scriptHash: "ab83023009d25a1f790d0eb44d3eaea66f92097bdd1064a2b1bae3bc",
+      address: "addr_test1wpfdc02rkmfyvh5kzzwwwk4kr2l9a8qa3g7feehl3ga022qez7f2d",
+    },
+    vesting: {
+      txHash: "5df3069a09affe4d4ecc3b2a10ae76339132494c483df40207dfe60ed88533c4",
+      outputIndex: 2,
+      scriptHash: "22de5b9b3db7c2e9f7cef943d5c8a6e667193114328c9676276a8bb1",
+      address: "addr_test1wpfdc02rkmfyvh5kzzwwwk4kr2l9a8qa3g7feehl3ga022qez7f2d",
+    },
+    periodLimit: {
+      txHash: "446b31dc1695c9958920f824b5115c8ceae0101088a3783409cc7ffcc99f57f4",
+      outputIndex: 0,
+      scriptHash: "592127e94e495624a47f1ecca30cb689c5b1a92a3b75342b6236d969",
+      address: "addr_test1wpfdc02rkmfyvh5kzzwwwk4kr2l9a8qa3g7feehl3ga022qez7f2d",
+    },
+    streamGuard: {
+      txHash: "446b31dc1695c9958920f824b5115c8ceae0101088a3783409cc7ffcc99f57f4",
+      outputIndex: 1,
+      scriptHash: "97f91384bfbcebb39893c61ced0b5f20bb0a27f67723abad8ddd3542",
+      address: "addr_test1wpfdc02rkmfyvh5kzzwwwk4kr2l9a8qa3g7feehl3ga022qez7f2d",
+    },
+  },
+  transactions: {
+    settingsLaunch:
+      "c74d008569c10c05c3c80b26664937b75407a2fc65ccdb3edac7fb2557ec23c3",
+    walletMint:
+      "637db4b878a007cdc14b009cf60c4517f629b1e1934765434e81a05f2c4de95a",
+    treasuryDeposit:
+      "898cd104b028dbd92ed464e361ccd07090cf136fddbd06f4b480bf6324d5ce72",
+    publishRefScripts1:
+      "5df3069a09affe4d4ecc3b2a10ae76339132494c483df40207dfe60ed88533c4",
+    publishRefScripts2:
+      "446b31dc1695c9958920f824b5115c8ceae0101088a3783409cc7ffcc99f57f4",
+    release:
+      "d3e7ea09376bc37a2b14017c18ee3a220d3656b828070d2a8b29874deee7213a",
+    claim:
+      "5cc2dee76effdc7443af3353bcaeffa57809a79b519ce732062c5776791837f7",
+  },
+  parameters: {
+    periodLimit: { intervalMs: 3_600_000, maxSpendLovelace: "25000000" },
+    streamGuard: {
+      maxReleaseLovelace: "10000000",
+      minDurationMs: 60_000,
+      minGraceMs: 60_000,
+    },
+    walletConfig: {
+      threshold: 2,
+      members: [
+        "e17e69ff281a734f5f99791c5b674c9f497321e0c19ac658450260cf",
+        "5354249ffa84a4d501a8cd66fa7b721ba450775f068e08b9c51c91e6",
+        "59fd23290a24bf06cdc63c9181133747661419d73d75ed2a4701f0eb",
+      ],
+    },
+  },
+};
+
+describe("OuroGrants Preprod CBOR decoders and chain-time state math", () => {
+  it("decodes real Preprod SettingsDatum, WalletDatum, and VestingDatum CBOR", () => {
+    const settings = decodeSettingsDatum(PREPROD_SETTINGS_DATUM_HEX);
+    expect(settings).toEqual({
+      threshold: 2,
+      members: MANIFEST.parameters.walletConfig.members,
+      hasPendingProposal: false,
+    });
+
+    const wallet = decodeWalletDatum(
+      PREPROD_WALLET_DATUM_HEX,
+      MANIFEST.scriptHashes.periodLimit,
+      MANIFEST.scriptHashes.streamGuard,
+    );
+    expect(wallet.spenderHashes).toEqual([
+      MANIFEST.scriptHashes.periodLimit,
+      MANIFEST.scriptHashes.streamGuard,
+    ]);
+    expect(wallet.periodState).toEqual({
+      periodEndMs: 1_797_004_800_000,
+      accSpendLovelace: 5_000_000n,
+    });
+    expect(wallet.streamGuardState).toBe(0n);
+
+    const vesting = decodeVestingDatum(PREPROD_VESTING_DATUM_HEX);
+    expect(vesting).toEqual({
+      beneficiary: {
+        kind: "key",
+        hash: "c5ad8d114fb97a3abbdce90251957d0b61709441bada19fefde4cd99",
+      },
+      locker: {
+        kind: "key",
+        hash: "e17e69ff281a734f5f99791c5b674c9f497321e0c19ac658450260cf",
+      },
+      vesting: [{ policyId: "", assetName: "", total: 5_000_000n }],
+      startTime: 1_797_002_432_000,
+      endTime: 1_797_002_552_000,
+      recoveryTime: 1_797_002_612_000,
+    });
+  });
+
+  it("filters vesting UTxOs strictly by locker and computes ticker from chainTimeMs", () => {
+    const wrongLockerHex = PREPROD_VESTING_DATUM_HEX.replace(
+      "e17e69ff281a734f5f99791c5b674c9f497321e0c19ac658450260cf",
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    );
+    const midpointMs = 1_797_002_432_000 + 60_000;
+
+    const { streams, ignoredCount } = filterStreamsByLocker(
+      [
+        {
+          tx_hash: "1".repeat(64),
+          output_index: 0,
+          amount: [{ unit: "lovelace", quantity: "5000000" }],
+          inline_datum: PREPROD_VESTING_DATUM_HEX,
+        },
+        {
+          tx_hash: "2".repeat(64),
+          output_index: 0,
+          amount: [{ unit: "lovelace", quantity: "5000000" }],
+          inline_datum: wrongLockerHex,
+        },
+        {
+          tx_hash: "3".repeat(64),
+          output_index: 0,
+          amount: [{ unit: "lovelace", quantity: "2000000" }],
+          inline_datum: "not-valid-cbor",
+        },
+        {
+          tx_hash: "4".repeat(64),
+          output_index: 1,
+          amount: [{ unit: "lovelace", quantity: "2000000" }],
+          inline_datum: null,
+        },
+      ],
+      MANIFEST.locker,
+      midpointMs,
+    );
+
+    expect(ignoredCount).toBe(3);
+    expect(streams).toHaveLength(1);
+    expect(streams[0]!.outRef).toBe(`${"1".repeat(64)}#0`);
+    expect(streams[0]!.vestedLovelace).toBe(2_500_000n);
+    expect(streams[0]!.claimableNowLovelace).toBe(2_500_000n);
+    expect(streams[0]!.vestedPercent).toBe(50);
+    expect(streams[0]!.status).toBe("Vesting");
+
+    expect(computeVestedQuantity(5_000_000n, 1_797_002_432_000, 1_797_002_552_000, 1_797_002_432_000)).toBe(0n);
+    expect(computeVestedQuantity(5_000_000n, 1_797_002_432_000, 1_797_002_552_000, 1_797_002_552_000)).toBe(5_000_000n);
+  });
+
+  it("computes active period usage and period rollover from chain time", () => {
+    const wallet = decodeWalletDatum(
+      PREPROD_WALLET_DATUM_HEX,
+      MANIFEST.scriptHashes.periodLimit,
+      MANIFEST.scriptHashes.streamGuard,
+    );
+
+    // Inside the stored period (< 1797004800000)
+    const inPeriod = computePeriodUsage(
+      wallet,
+      3_600_000,
+      25_000_000n,
+      1_797_002_500_000,
+    );
+    expect(inPeriod.activeSpentLovelace).toBe(5_000_000n);
+    expect(inPeriod.activeRemainingLovelace).toBe(20_000_000n);
+    expect(inPeriod.utilizationPercent).toBe(20);
+    expect(inPeriod.rolledOverSinceLastSpend).toBe(false);
+
+    // Next period (>= 1797004800000)
+    const rolled = computePeriodUsage(
+      wallet,
+      3_600_000,
+      25_000_000n,
+      1_797_004_900_000,
+    );
+    expect(rolled.activeSpentLovelace).toBe(0n);
+    expect(rolled.activeRemainingLovelace).toBe(25_000_000n);
+    expect(rolled.rolledOverSinceLastSpend).toBe(true);
+    expect(rolled.storedAccSpendLovelace).toBe(5_000_000n);
+  });
+
+  it("classifies protocol events and ignores unrelated vesting transactions", () => {
+    const relEvent = classifyProtocolTransaction(
+      MANIFEST.transactions.release,
+      {
+        hash: MANIFEST.transactions.release,
+        block_height: 5517012,
+        block_time: 1797002400,
+        valid_contract: true,
+      },
+      {
+        hash: MANIFEST.transactions.release,
+        inputs: [
+          {
+            address: MANIFEST.scriptAddresses.wallet,
+            output_index: 0,
+            amount: [{ unit: "lovelace", quantity: "17000000" }],
+          },
+        ],
+        outputs: [
+          {
+            address: MANIFEST.scriptAddresses.vesting,
+            output_index: 0,
+            amount: [{ unit: "lovelace", quantity: "5000000" }],
+            inline_datum: PREPROD_VESTING_DATUM_HEX,
+          },
+          {
+            address: MANIFEST.scriptAddresses.wallet,
+            output_index: 1,
+            amount: [{ unit: "lovelace", quantity: "12000000" }],
+            inline_datum: PREPROD_WALLET_DATUM_HEX,
+          },
+        ],
+      },
+      MANIFEST,
+    );
+    expect(relEvent?.kind).toBe("Release Stream");
+    expect(relEvent?.streamRef).toBe(`${MANIFEST.transactions.release}#0`);
+
+    // Unrelated tx touching linear_vesting with a different locker is ignored
+    const foreignHex = PREPROD_VESTING_DATUM_HEX.replace(
+      "e17e69ff281a734f5f99791c5b674c9f497321e0c19ac658450260cf",
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    );
+    const foreign = classifyProtocolTransaction(
+      "f".repeat(64),
+      { hash: "f".repeat(64), block_height: 5517099, block_time: 1797009999 },
+      {
+        hash: "f".repeat(64),
+        inputs: [
+          {
+            address: MANIFEST.scriptAddresses.vesting,
+            output_index: 0,
+            amount: [{ unit: "lovelace", quantity: "3000000" }],
+            inline_datum: foreignHex,
+          },
+        ],
+        outputs: [],
+      },
+      MANIFEST,
+    );
+    expect(foreign).toBeNull();
+  });
+});
