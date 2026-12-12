@@ -1,0 +1,92 @@
+{
+  "network": "preprod",
+  "networkId": 0,
+  "walletTokenName": "57414c4c4554",
+  "walletNftUnit": "ab83023009d25a1f790d0eb44d3eaea66f92097bdd1064a2b1bae3bc57414c4c4554",
+  "locker": {
+    "kind": "key",
+    "hash": "e17e69ff281a734f5f99791c5b674c9f497321e0c19ac658450260cf",
+    "address": "addr_test1qrshu60l9qd8xn6ln9u3ckm8fj05juepurqe43jcg5pxpnmjky9tncjqakmmda0qx8tjf3cnu6u3xxdgwwdflpk26kcqaxk4h8"
+  },
+  "scriptAddresses": {
+    "settings": "addr_test1wq5ayc8ka6h78clrp808nezpmxhwd89hd0gamfmrwpzns4gmm0tn3",
+    "wallet": "addr_test1wz4cxq3sp8f958mep58tgnf746nxlysf00w3qe9zkxaw80quqcjfl",
+    "vesting": "addr_test1wq3dukum8kmu960hemu584wg5mnxwxf3zsege9nkya4ghvg0mmkaq",
+    "referenceScriptStore": "addr_test1wpfdc02rkmfyvh5kzzwwwk4kr2l9a8qa3g7feehl3ga022qez7f2d"
+  },
+  "scriptHashes": {
+    "settings": "29d260f6eeafe3e3e309de79e441d9aee69cb76bd1dda76370453855",
+    "wallet": "ab83023009d25a1f790d0eb44d3eaea66f92097bdd1064a2b1bae3bc",
+    "vesting": "22de5b9b3db7c2e9f7cef943d5c8a6e667193114328c9676276a8bb1",
+    "periodLimit": "592127e94e495624a47f1ecca30cb689c5b1a92a3b75342b6236d969",
+    "streamGuard": "97f91384bfbcebb39893c61ced0b5f20bb0a27f67723abad8ddd3542"
+  },
+  "policyIds": {
+    "settings": "29d260f6eeafe3e3e309de79e441d9aee69cb76bd1dda76370453855",
+    "smartWallet": "ab83023009d25a1f790d0eb44d3eaea66f92097bdd1064a2b1bae3bc"
+  },
+  "referenceScripts": {
+    "settings": {
+      "txHash": "5df3069a09affe4d4ecc3b2a10ae76339132494c483df40207dfe60ed88533c4",
+      "outputIndex": 0,
+      "scriptHash": "29d260f6eeafe3e3e309de79e441d9aee69cb76bd1dda76370453855",
+      "address": "addr_test1wpfdc02rkmfyvh5kzzwwwk4kr2l9a8qa3g7feehl3ga022qez7f2d"
+    },
+    "wallet": {
+      "txHash": "5df3069a09affe4d4ecc3b2a10ae76339132494c483df40207dfe60ed88533c4",
+      "outputIndex": 1,
+      "scriptHash": "ab83023009d25a1f790d0eb44d3eaea66f92097bdd1064a2b1bae3bc",
+      "address": "addr_test1wpfdc02rkmfyvh5kzzwwwk4kr2l9a8qa3g7feehl3ga022qez7f2d"
+    },
+    "vesting": {
+      "txHash": "5df3069a09affe4d4ecc3b2a10ae76339132494c483df40207dfe60ed88533c4",
+      "outputIndex": 2,
+      "scriptHash": "22de5b9b3db7c2e9f7cef943d5c8a6e667193114328c9676276a8bb1",
+      "address": "addr_test1wpfdc02rkmfyvh5kzzwwwk4kr2l9a8qa3g7feehl3ga022qez7f2d"
+    },
+    "periodLimit": {
+      "txHash": "446b31dc1695c9958920f824b5115c8ceae0101088a3783409cc7ffcc99f57f4",
+      "outputIndex": 0,
+      "scriptHash": "592127e94e495624a47f1ecca30cb689c5b1a92a3b75342b6236d969",
+      "address": "addr_test1wpfdc02rkmfyvh5kzzwwwk4kr2l9a8qa3g7feehl3ga022qez7f2d"
+    },
+    "streamGuard": {
+      "txHash": "446b31dc1695c9958920f824b5115c8ceae0101088a3783409cc7ffcc99f57f4",
+      "outputIndex": 1,
+      "scriptHash": "97f91384bfbcebb39893c61ced0b5f20bb0a27f67723abad8ddd3542",
+      "address": "addr_test1wpfdc02rkmfyvh5kzzwwwk4kr2l9a8qa3g7feehl3ga022qez7f2d"
+    }
+  },
+  "transactions": {
+    "settingsLaunch": "c74d008569c10c05c3c80b26664937b75407a2fc65ccdb3edac7fb2557ec23c3",
+    "walletMint": "637db4b878a007cdc14b009cf60c4517f629b1e1934765434e81a05f2c4de95a",
+    "treasuryDeposit": "898cd104b028dbd92ed464e361ccd07090cf136fddbd06f4b480bf6324d5ce72",
+    "publishRefScripts1": "5df3069a09affe4d4ecc3b2a10ae76339132494c483df40207dfe60ed88533c4",
+    "publishRefScripts2": "446b31dc1695c9958920f824b5115c8ceae0101088a3783409cc7ffcc99f57f4",
+    "release": "d3e7ea09376bc37a2b14017c18ee3a220d3656b828070d2a8b29874deee7213a",
+    "claim": "5cc2dee76effdc7443af3353bcaeffa57809a79b519ce732062c5776791837f7"
+  },
+  "parameters": {
+    "periodLimit": {
+      "intervalMs": 3600000,
+      "maxSpendLovelace": "25000000"
+    },
+    "streamGuard": {
+      "maxReleaseLovelace": "10000000",
+      "minDurationMs": 60000,
+      "minGraceMs": 60000
+    },
+    "walletConfig": {
+      "threshold": 2,
+      "members": [
+        "e17e69ff281a734f5f99791c5b674c9f497321e0c19ac658450260cf",
+        "5354249ffa84a4d501a8cd66fa7b721ba450775f068e08b9c51c91e6",
+        "59fd23290a24bf06cdc63c9181133747661419d73d75ed2a4701f0eb"
+      ]
+    },
+    "seeds": {
+      "settingsSeed": "f2b060a4f2f44c9b724ee6502df6d04820c98004ee343e07b02ae76ff8c8a7b3#0",
+      "walletSeed": "c74d008569c10c05c3c80b26664937b75407a2fc65ccdb3edac7fb2557ec23c3#1"
+    }
+  }
+}
