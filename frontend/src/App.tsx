@@ -2,12 +2,10 @@ import { useCallback, useEffect, useState } from "react";
 
 import {
   type Cip30WalletApi,
-  claimStreamWithLace,
   type ConnectedWalletState,
   evaluateClaimPrerequisites,
   getInstalledLaceProvider,
-  inspectCip30Wallet,
-} from "./lib/claim-stream.js";
+} from "./lib/claim-prereqs.js";
 import {
   cardanoscanAddressUrl,
   cardanoscanTxUrl,
@@ -159,18 +157,32 @@ export function App() {
   ]);
 
   async function refreshWalletInspection(api: Cip30WalletApi) {
-    const state = await inspectCip30Wallet(api, {
-      walletName: "Lace",
-      checkAddressOnPreprod: async (bech32Address) => {
-        const res = await fetch(
-          `/api/blockfrost/addresses/${encodeURIComponent(bech32Address)}/utxos?count=1`,
-        );
-        if (!res.ok) return false;
-        const rows = (await res.json()) as unknown[];
-        return Array.isArray(rows) && rows.length > 0;
-      },
-    });
-    setWalletState(state);
+    setWalletError(null);
+    setWalletBusy(true);
+    try {
+      const { inspectCip30Wallet } = await import("./lib/claim-stream.js");
+      const state = await inspectCip30Wallet(api, {
+        walletName: "Lace",
+        checkAddressOnPreprod: async (bech32Address) => {
+          const res = await fetch(
+            `/api/blockfrost/addresses/${encodeURIComponent(bech32Address)}/utxos?count=1`,
+          );
+          if (!res.ok) return false;
+          const rows = (await res.json()) as unknown[];
+          return Array.isArray(rows) && rows.length > 0;
+        },
+      });
+      setWalletState(state);
+    } catch (err) {
+      setWalletState(null);
+      setWalletError(
+        err instanceof Error
+          ? err.message
+          : "Failed to inspect Lace CIP-30 wallet",
+      );
+    } finally {
+      setWalletBusy(false);
+    }
   }
 
   async function handleConnectLace() {
@@ -240,6 +252,7 @@ export function App() {
         "/api/blockfrost",
         window.location.origin,
       ).toString();
+      const { claimStreamWithLace } = await import("./lib/claim-stream.js");
       const result = await claimStreamWithLace({
         manifest,
         stream: selectedResolution.stream,
