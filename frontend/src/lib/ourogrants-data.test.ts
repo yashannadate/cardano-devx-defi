@@ -11,6 +11,8 @@ import {
   type DeploymentManifest,
   didTxSpendTreasuryNft,
   filterStreamsByLocker,
+  parseStreamHash,
+  streamHashHref,
 } from "./ourogrants-data.js";
 
 // Verbatim public inline datum hex payloads captured from Preprod txs:
@@ -397,5 +399,18 @@ describe("OuroGrants Preprod CBOR decoders and chain-time state math", () => {
       MANIFEST,
     );
     expect(foreign).toBeNull();
+  });
+
+  it("parses and builds #stream=<txhash>#<index> claim links cleanly", () => {
+    const hash = "D3E7EA09376BC37A2B14017C18EE3A220D3656B828070D2A8B29874DEEE7213A";
+    expect(parseStreamHash(`#stream=${hash}#2`)).toEqual({
+      txHash: hash.toLowerCase(),
+      outputIndex: 2,
+      outRef: `${hash.toLowerCase()}#2`,
+    });
+    expect(streamHashHref(hash, 2)).toBe(`#stream=${hash.toLowerCase()}#2`);
+    expect(parseStreamHash("#stream=short#0")).toBeNull();
+    expect(parseStreamHash("#other=123")).toBeNull();
+    expect(parseStreamHash("")).toBeNull();
   });
 });

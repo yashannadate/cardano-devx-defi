@@ -1109,3 +1109,129 @@ export async function fetchReadOnlyDashboardState(
     activity,
   };
 }
+
+export interface StreamRef {
+  txHash: string;
+  outputIndex: number;
+  outRef: string;
+}
+
+export function parseStreamHash(hash: string): StreamRef | null {
+  const cleaned = hash.trim().replace(/^#/, "");
+  if (!cleaned) return null;
+  const match = /^stream=([0-9a-fA-F]{64})#(\d+)$/.exec(cleaned);
+  if (!match) return null;
+  const txHash = match[1]!.toLowerCase();
+  const outputIndex = Number(match[2]!);
+  if (!Number.isSafeInteger(outputIndex) || outputIndex < 0) return null;
+  return {
+    txHash,
+    outputIndex,
+    outRef: `${txHash}#${outputIndex}`,
+  };
+}
+
+export function streamHashHref(txHash: string, outputIndex: number): string {
+  return `#stream=${txHash.toLowerCase()}#${outputIndex}`;
+}
+
+export type ResolvedStreamResult =
+  | { kind: "unspent"; stream: StreamViewModel }
+  | { kind: "spent"; stream: StreamViewModel; reason: string }
+  | { kind: "not-found"; reason: string };
+
+export async function resolveStreamByRef(
+  ref: StreamRef,
+  manifest: DeploymentManifest,
+  dashboard: ReadOnlyDashboardState | null,
+): Promise<ResolvedStreamResult> {
+  const activeMatch = dashboard?.streams.find((s) => s.outRef === ref.outRef);
+  if (activeMatch) {
+    return { kind: "unspent", stream: activeMatch };
+  }
+
+  let txUtxos: BlockfrostTxUtxosResponse | null = null;
+  try {
+    txUtxos = await fetchJson<BlockfrostTxUtxosResponse>(
+      `/api/blockfrost/txs/${ref.txHash}/utxos`,
+    );
+  } catch (err) {
+    return {
+      kind: "not-found",
+      reason: `Could not fetch transaction ${ref.txHash} from Preprod: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  if (!txUtxos) {
+    return {
+      kind: "not-found",
+      reason: `Transaction ${ref.outRef} was not found on Preprod.`,
+    };
+  }
+
+  const out = txUtxos.outputs.find((o) => o.output_index === ref.outputIndex);
+  if (!out) {
+    return {
+      kind: "not-found",
+      reason: `Transaction ${ref.txHash} has no output index #${ref.outputIndex}.`,
+    };
+  }
+
+  if (out.address !== manifest.scriptAddresses.vesting || !out.inline_datum) {
+    return {
+      kind: "not-found",
+      reason: `Output ${ref.outRef} is not a linear_vesting stream UTxO.`,
+    };
+  }
+
+  let datum: DecodedVestingDatum;
+  try {
+    datum = decodeVestingDatum(out.inline_datum);
+  } catch {
+    return {
+      kind: "not-found",
+      reason: `Output ${ref.outRef} has invalid VestingDatum CBOR.`,
+    };
+  }
+
+  if (
+    datum.locker.kind !== manifest.locker.kind ||
+    datum.locker.hash.toLowerCase() !== manifest.locker.hash.toLowerCase()
+  ) {
+    return {
+      kind: "not-found",
+      reason: `Output ${ref.outRef} belongs to a different locker (${datum.locker.hash.slice(0, 12)}...), not this treasury.`,
+    };
+  }
+
+  const chainTimeMs = dashboard?.chainTip.timeMs ?? Date.now();
+  const verified = didTxSpendTreasuryNft(txUtxos, manifest);
+  const stream = computeStreamMetrics(
+    {
+      tx_hash: ref.txHash,
+      output_index: ref.outputIndex,
+      amount: out.amount,
+    },
+    datum,
+    chainTimeMs,
+    verified,
+  );
+
+  // Check whether this exact out-ref is currently unspent at linear_vesting.
+  const allVestingUtxos = await fetchAllAddressUtxos(
+    manifest.scriptAddresses.vesting,
+  );
+  const stillUnspent = allVestingUtxos.some(
+    (u) => u.tx_hash === ref.txHash && u.output_index === ref.outputIndex,
+  );
+  if (stillUnspent) {
+    return { kind: "unspent", stream };
+  }
+
+  return {
+    kind: "spent",
+    stream,
+    reason:
+      "This vesting stream UTxO has already been spent (claimed or recovered) and is no longer claimable.",
+  };
+}

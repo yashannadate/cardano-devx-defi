@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
 
 import {
+  type Cip30WalletApi,
+  claimStreamWithLace,
+  type ConnectedWalletState,
+  evaluateClaimPrerequisites,
+  getInstalledLaceProvider,
+  inspectCip30Wallet,
+} from "./lib/claim-stream.js";
+import {
   cardanoscanAddressUrl,
   cardanoscanTxUrl,
   type DeploymentManifest,
@@ -8,8 +16,12 @@ import {
   formatAda,
   formatChainUtc,
   formatDurationMs,
+  parseStreamHash,
   type ReadOnlyDashboardState,
+  type ResolvedStreamResult,
+  resolveStreamByRef,
   shortenHash,
+  streamHashHref,
 } from "./lib/ourogrants-data.js";
 
 interface HealthResponse {
@@ -31,6 +43,28 @@ export function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedText, setCopiedText] = useState<string | null>(null);
+
+  const [urlHash, setUrlHash] = useState(() =>
+    typeof window !== "undefined" ? window.location.hash : "",
+  );
+  const [selectedResolution, setSelectedResolution] =
+    useState<ResolvedStreamResult | null>(null);
+  const [resolvingSelected, setResolvingSelected] = useState(false);
+
+  const [laceApi, setLaceApi] = useState<Cip30WalletApi | null>(null);
+  const [walletState, setWalletState] = useState<ConnectedWalletState | null>(
+    null,
+  );
+  const [walletBusy, setWalletBusy] = useState(false);
+  const [walletError, setWalletError] = useState<string | null>(null);
+
+  const [claiming, setClaiming] = useState(false);
+  const [claimError, setClaimError] = useState<string | null>(null);
+  const [claimTxHash, setClaimTxHash] = useState<string | null>(null);
+
+  const selectedStreamRef = parseStreamHash(urlHash);
+  const hasMalformedStreamHash =
+    urlHash.startsWith("#stream=") && !selectedStreamRef;
 
   const loadAll = useCallback(async (isBackground = false) => {
     if (isBackground) {
@@ -79,6 +113,150 @@ export function App() {
     }, POLL_INTERVAL_MS);
     return () => window.clearInterval(timer);
   }, [loadAll]);
+
+  useEffect(() => {
+    const onHashChange = () => {
+      setUrlHash(window.location.hash);
+      setClaimError(null);
+      setClaimTxHash(null);
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
+
+  useEffect(() => {
+    if (!selectedStreamRef || !manifest || !health?.configured) {
+      setSelectedResolution(null);
+      setResolvingSelected(false);
+      return;
+    }
+    let cancelled = false;
+    setResolvingSelected(true);
+    resolveStreamByRef(selectedStreamRef, manifest, dashboard)
+      .then((res) => {
+        if (!cancelled) setSelectedResolution(res);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setSelectedResolution({
+            kind: "not-found",
+            reason:
+              err instanceof Error ? err.message : "Failed to inspect stream",
+          });
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setResolvingSelected(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    selectedStreamRef?.outRef,
+    manifest,
+    dashboard,
+    health?.configured,
+  ]);
+
+  async function refreshWalletInspection(api: Cip30WalletApi) {
+    const state = await inspectCip30Wallet(api, {
+      walletName: "Lace",
+      checkAddressOnPreprod: async (bech32Address) => {
+        const res = await fetch(
+          `/api/blockfrost/addresses/${encodeURIComponent(bech32Address)}/utxos?count=1`,
+        );
+        if (!res.ok) return false;
+        const rows = (await res.json()) as unknown[];
+        return Array.isArray(rows) && rows.length > 0;
+      },
+    });
+    setWalletState(state);
+  }
+
+  async function handleConnectLace() {
+    setWalletError(null);
+    setClaimError(null);
+    const descriptor = getInstalledLaceProvider();
+    if (!descriptor) {
+      setWalletError(
+        "Lace browser wallet (window.cardano.lace) was not detected. Install Lace or switch to a browser profile with Lace enabled.",
+      );
+      return;
+    }
+    setWalletBusy(true);
+    try {
+      const api = await descriptor.enable();
+      setLaceApi(api);
+      await refreshWalletInspection(api);
+    } catch (err) {
+      setLaceApi(null);
+      setWalletState(null);
+      setWalletError(
+        err instanceof Error
+          ? err.message
+          : "Failed to connect Lace CIP-30 wallet",
+      );
+    } finally {
+      setWalletBusy(false);
+    }
+  }
+
+  function handleDisconnectWallet() {
+    setLaceApi(null);
+    setWalletState(null);
+    setWalletError(null);
+    setClaimError(null);
+  }
+
+  function openStreamHash(href: string) {
+    window.location.hash = href;
+    setUrlHash(window.location.hash);
+  }
+
+  function clearStreamHash() {
+    if (window.location.hash) {
+      window.location.hash = "";
+    }
+    setUrlHash("");
+    setSelectedResolution(null);
+    setClaimError(null);
+    setClaimTxHash(null);
+  }
+
+  async function handleClaimWithLace() {
+    if (
+      !manifest ||
+      !laceApi ||
+      !selectedResolution ||
+      selectedResolution.kind !== "unspent"
+    ) {
+      return;
+    }
+    setClaimError(null);
+    setClaimTxHash(null);
+    setClaiming(true);
+    try {
+      const proxyBaseUrl = new URL(
+        "/api/blockfrost",
+        window.location.origin,
+      ).toString();
+      const result = await claimStreamWithLace({
+        manifest,
+        stream: selectedResolution.stream,
+        cip30Api: laceApi,
+        proxyBaseUrl,
+      });
+      setClaimTxHash(result.txHash);
+      await refreshWalletInspection(laceApi);
+      await loadAll(true);
+    } catch (err) {
+      setClaimError(
+        err instanceof Error ? err.message : "Lace claim transaction failed",
+      );
+    } finally {
+      setClaiming(false);
+    }
+  }
 
   async function handleCopy(label: string, value: string) {
     try {
@@ -170,8 +348,310 @@ export function App() {
         </section>
       )}
 
-      {/* Top KPI Cards */}
-      <section className="kpi-grid">
+      {hasMalformedStreamHash && (
+        <section className="card error-box">
+          <div>
+            <strong>Invalid Stream Link:</strong> Expected{" "}
+            <code>#stream=&lt;64-hex-txhash&gt;#&lt;index&gt;</code>.
+          </div>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={clearStreamHash}
+          >
+            Back to Full Dashboard
+          </button>
+        </section>
+      )}
+
+      {/* Single-Stream Claim View (#stream=<txhash>#<index>) */}
+      {selectedStreamRef && (
+        <section className="card section-spacer single-stream-view">
+          <div className="section-header">
+            <div>
+              <p className="eyebrow">Single Stream Claim View</p>
+              <h2 className="mono">{shortenHash(selectedStreamRef.txHash, 14, 10)}#{selectedStreamRef.outputIndex}</h2>
+            </div>
+            <div className="hero-actions">
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() =>
+                  void handleCopy(
+                    "claim-link",
+                    `${window.location.origin}/${streamHashHref(selectedStreamRef.txHash, selectedStreamRef.outputIndex)}`,
+                  )
+                }
+              >
+                {copiedText === "claim-link" ? "Link Copied" : "Copy Claim Link"}
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={clearStreamHash}
+              >
+                ← Back to Overview
+              </button>
+            </div>
+          </div>
+
+          {!health?.configured ? (
+            <div className="empty-state">
+              Configure a Preprod provider key in{" "}
+              <code>frontend/.env.local</code> to inspect and claim this stream.
+            </div>
+          ) : resolvingSelected && !selectedResolution ? (
+            <p className="muted">Inspecting stream UTxO on Preprod...</p>
+          ) : selectedResolution?.kind === "not-found" ? (
+            <div className="error-box">
+              <div>
+                <strong>Stream Not Found / Rejected:</strong>{" "}
+                {selectedResolution.reason}
+              </div>
+            </div>
+          ) : selectedResolution ? (
+            (() => {
+              const stream = selectedResolution.stream;
+              const isUnspent = selectedResolution.kind === "unspent";
+              const chainTimeMs = dashboard?.chainTip.timeMs ?? Date.now();
+              const prereqs = evaluateClaimPrerequisites({
+                stream,
+                isUnspent,
+                walletState,
+                chainTimeMs,
+              });
+              const checkList = [
+                prereqs.checks.networkPreprod,
+                prereqs.checks.beneficiaryMatch,
+                prereqs.checks.collateralExists,
+                prereqs.checks.claimableAboveMinimum,
+              ];
+
+              return (
+                <>
+                  {selectedResolution.kind === "spent" && (
+                    <div className="warn-box section-spacer">
+                      <strong>Stream Already Spent:</strong>{" "}
+                      {selectedResolution.reason}{" "}
+                      <a
+                        href={cardanoscanTxUrl(network, stream.txHash)}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="link"
+                      >
+                        View creation tx on Cardanoscan ↗
+                      </a>
+                    </div>
+                  )}
+
+                  {!stream.verified && (
+                    <p className="unverified-note small">
+                      Unverified stream: the transaction that created this UTxO
+                      did not spend the treasury wallet UTxO carrying the WALLET
+                      NFT.
+                    </p>
+                  )}
+
+                  <div
+                    className={`stream-card ${stream.verified ? "" : "stream-unverified"}`}
+                  >
+                    <div className="stream-top">
+                      <div>
+                        <a
+                          href={cardanoscanTxUrl(network, stream.txHash)}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="mono link"
+                        >
+                          {stream.outRef} ↗
+                        </a>
+                        <div className="small muted">
+                          Beneficiary ({stream.datum.beneficiary.kind}):{" "}
+                          <span className="mono">
+                            {stream.datum.beneficiary.hash}
+                          </span>
+                        </div>
+                        <div className="small muted">
+                          Recovery Locker ({stream.datum.locker.kind}):{" "}
+                          <span className="mono">{stream.datum.locker.hash}</span>
+                        </div>
+                      </div>
+                      <div className="badge-group">
+                        <span
+                          className={`status-pill ${stream.verified ? "status-verified" : "status-unverified"}`}
+                        >
+                          {stream.verified ? "Verified" : "Unverified"}
+                        </span>
+                        <span
+                          className={`status-pill ${isUnspent ? `status-${stream.status.toLowerCase().replace(/\s+/g, "-")}` : "status-spent"}`}
+                        >
+                          {isUnspent ? stream.status : "Already Spent"}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="progress-track">
+                      <div
+                        className="progress-fill ok-fill"
+                        style={{ width: `${stream.vestedPercent}%` }}
+                      />
+                    </div>
+
+                    <div className="stream-metrics">
+                      <div>
+                        <span className="muted small">Vested (at chain tip)</span>
+                        <div>
+                          <strong>{formatAda(stream.vestedLovelace)}</strong> /{" "}
+                          {formatAda(stream.totalAdaLovelace)} ({stream.vestedPercent}%)
+                        </div>
+                      </div>
+                      <div>
+                        <span className="muted small">Withdrawable Now</span>
+                        <div>
+                          <strong>
+                            {isUnspent
+                              ? formatAda(prereqs.withdrawableNowLovelace)
+                              : "0.00 ADA (spent)"}
+                          </strong>
+                        </div>
+                      </div>
+                      <div>
+                        <span className="muted small">
+                          {isUnspent ? "Locked in UTxO" : "Historical Lock Amount"}
+                        </span>
+                        <div>{formatAda(stream.heldLovelace)}</div>
+                      </div>
+                    </div>
+
+                    <div className="stream-schedule small muted">
+                      <span>Start: {formatChainUtc(stream.datum.startTime)}</span>
+                      <span>End: {formatChainUtc(stream.datum.endTime)}</span>
+                      <span>
+                        Recovery: {formatChainUtc(stream.datum.recoveryTime)}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Lace CIP-30 Preprod Claim Box */}
+                  <div className="claim-box">
+                    <div className="section-header">
+                      <div>
+                        <h3>Beneficiary Claim (Lace CIP-30 · Preprod)</h3>
+                        <p className="muted small">
+                          Uses published vesting reference script{" "}
+                          <span className="mono">
+                            {manifest
+                              ? `${shortenHash(manifest.referenceScripts.vesting.txHash, 10, 6)}#${manifest.referenceScripts.vesting.outputIndex}`
+                              : "—"}
+                          </span>
+                          . Signing stays inside Lace — mnemonics and private
+                          keys never touch the server.
+                        </p>
+                      </div>
+                      <div className="hero-actions">
+                        {laceApi ? (
+                          <>
+                            <button
+                              type="button"
+                              className="btn-secondary"
+                              onClick={() =>
+                                void refreshWalletInspection(laceApi)
+                              }
+                              disabled={walletBusy || claiming}
+                            >
+                              {walletBusy ? "Checking..." : "Refresh Lace"}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-secondary"
+                              onClick={handleDisconnectWallet}
+                              disabled={claiming}
+                            >
+                              Disconnect
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            onClick={() => void handleConnectLace()}
+                            disabled={walletBusy}
+                          >
+                            {walletBusy
+                              ? "Connecting Lace..."
+                              : "Connect Lace (Preprod)"}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {walletError && (
+                      <div className="error-box small-gap">
+                        <strong>Lace Connection Error:</strong> {walletError}
+                      </div>
+                    )}
+
+                    <ul className="check-list">
+                      {checkList.map((chk) => (
+                        <li
+                          key={chk.label}
+                          className={`check-item ${chk.ok ? "check-ok" : "check-fail"}`}
+                        >
+                          <span className="check-badge">
+                            {chk.ok ? "PASS" : "FAIL"}
+                          </span>
+                          <div>
+                            <strong>{chk.label}</strong>
+                            <div className="small muted">{chk.detail}</div>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+
+                    {claimError && (
+                      <div className="error-box small-gap">
+                        <strong>Claim Failed:</strong> {claimError}
+                      </div>
+                    )}
+
+                    {claimTxHash && (
+                      <div className="success-box small-gap">
+                        <strong>Claim Transaction Submitted:</strong>{" "}
+                        <a
+                          href={cardanoscanTxUrl(network, claimTxHash)}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="mono link"
+                        >
+                          {claimTxHash} ↗
+                        </a>
+                      </div>
+                    )}
+
+                    <div className="claim-actions">
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        disabled={!prereqs.canClaim || claiming || !laceApi}
+                        onClick={() => void handleClaimWithLace()}
+                      >
+                        {claiming
+                          ? "Building & Signing in Lace..."
+                          : `Claim ${formatAda(prereqs.withdrawableNowLovelace)} with Lace`}
+                      </button>
+                    </div>
+                  </div>
+                </>
+              );
+            })()
+          ) : null}
+        </section>
+      )}
+
+      {!selectedStreamRef && (
+        <>
+          {/* Top KPI Cards */}
+          <section className="kpi-grid">
         <article className="card">
           <h2>Treasury Balance</h2>
           <div className="kpi-value">
@@ -412,6 +892,31 @@ export function App() {
                   <span>Start: {formatChainUtc(stream.datum.startTime)}</span>
                   <span>End: {formatChainUtc(stream.datum.endTime)}</span>
                   <span>Recovery: {formatChainUtc(stream.datum.recoveryTime)}</span>
+                  <span className="stream-link-actions">
+                    <a
+                      href={streamHashHref(stream.txHash, stream.outputIndex)}
+                      className="link"
+                      onClick={() =>
+                        openStreamHash(
+                          streamHashHref(stream.txHash, stream.outputIndex),
+                        )
+                      }
+                    >
+                      Open Claim View →
+                    </a>
+                    <button
+                      type="button"
+                      className="btn-copy"
+                      onClick={() =>
+                        void handleCopy(
+                          stream.outRef,
+                          `${window.location.origin}/${streamHashHref(stream.txHash, stream.outputIndex)}`,
+                        )
+                      }
+                    >
+                      {copiedText === stream.outRef ? "Copied" : "Copy Link"}
+                    </button>
+                  </span>
                 </div>
               </div>
             ))}
@@ -464,7 +969,14 @@ export function App() {
                   <div>{event.summary}</div>
                   {event.streamRef && (
                     <div className="small muted mono">
-                      Stream UTxO: {shortenHash(event.streamRef, 12, 8)}
+                      Stream UTxO:{" "}
+                      <a
+                        href={`#stream=${event.streamRef}`}
+                        className="link"
+                        onClick={() => openStreamHash(`#stream=${event.streamRef}`)}
+                      >
+                        {shortenHash(event.streamRef, 12, 8)}
+                      </a>
                     </div>
                   )}
                 </div>
@@ -572,6 +1084,8 @@ export function App() {
             ))}
           </div>
         </section>
+      )}
+        </>
       )}
     </main>
   );
