@@ -15,6 +15,7 @@ import {
   TxBuilder,
   YaciProvider,
 } from "@meshsdk/core";
+import { Serialization, TxCBOR } from "@meshsdk/core-cst";
 import { config as loadDotenv } from "dotenv";
 import { describe, expect, it } from "vitest";
 
@@ -29,6 +30,8 @@ import {
   getChainTip,
   MAX_BATCH_STREAMS,
   milestoneTrancheSpecs,
+  OUROGRANTS_ACCOUNTING_METADATA_LABEL,
+  parseAccountingMetadata,
   payrollRunSpecs,
   recoverStream,
   recoverStreamParts,
@@ -809,6 +812,73 @@ function collectMetrics(
         expect(
           Number(metricsN.totalSteps) / Number(metricsN.maxTxExSteps),
         ).toBeLessThanOrEqual(0.6);
+      }
+
+      // (e) Release with public accounting metadata (label 67400) via Mesh parts API
+      const longMemo =
+        "Milestone 2 engineering sprint payout with a multi-chunk memo > 64 bytes on Cardano.";
+      const expectedMeta = {
+        program: "Core Tooling Q4",
+        category: "Infrastructure",
+        memo: longMemo,
+        evidenceHash: "sha256:9f86d081884c7d659a2feaa0c55ad015",
+      };
+      const metaRelease = await releaseBatch({
+        provider,
+        network,
+        payer: member1.wallet,
+        treasury,
+        coSignerWallets: [member1.wallet, member2.wallet],
+        signerKeyHashes: [member1.keyHash, member2.keyHash],
+        streams: [
+          {
+            beneficiary: { kind: "key", hash: alice.keyHash },
+            amountLovelace: 3n * ADA,
+            durationMs: 12_000,
+            graceMs: 5_000,
+          },
+          {
+            beneficiary: { kind: "key", hash: bob.keyHash },
+            amountLovelace: 2n * ADA,
+            durationMs: 12_000,
+            graceMs: 5_000,
+          },
+        ],
+        ttlMs: 8_000,
+        minRemainingInPeriodMs: 30_000,
+        accountingMetadata: expectedMeta,
+      });
+      collectMetrics("batch.release (N=2 + label 67400 metadata)", metaRelease.built, protocolParams);
+      expect(metaRelease.txHash).toMatch(/^[0-9a-f]{64}$/);
+      expect(metaRelease.streams).toHaveLength(2);
+
+      const decodedTx = Serialization.Transaction.fromCbor(
+        TxCBOR(metaRelease.built.signedTx!),
+      );
+      const labelBlob = decodedTx
+        .auxiliaryData()
+        ?.toCore()
+        .blob?.get(BigInt(OUROGRANTS_ACCOUNTING_METADATA_LABEL));
+      expect(labelBlob).toBeInstanceOf(Map);
+      const decodedAccounting = parseAccountingMetadata(
+        Object.fromEntries((labelBlob as Map<unknown, unknown>).entries()),
+      );
+      expect(decodedAccounting).toEqual(expectedMeta);
+
+      // Query Yaci indexer metadata endpoint if exposed on this devkit build
+      const metaRes = await fetch(
+        `${indexerUrl}/txs/${metaRelease.txHash}/metadata`,
+      );
+      if (metaRes.ok) {
+        const metaRows = (await metaRes.json()) as Array<{
+          label: string;
+          json_metadata: unknown;
+        }>;
+        const entry = metaRows.find(
+          (row) => String(row.label) === String(OUROGRANTS_ACCOUNTING_METADATA_LABEL),
+        );
+        expect(entry).toBeDefined();
+        expect(parseAccountingMetadata(entry?.json_metadata)).toEqual(expectedMeta);
       }
     }, 240_000);
   },

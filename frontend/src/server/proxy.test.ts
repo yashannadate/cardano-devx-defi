@@ -12,6 +12,8 @@ import {
 } from "./config.js";
 import {
   createFrontendServer,
+  listDeploymentProfiles,
+  resolveDeploymentProfileFile,
   sanitizeProxyPath,
   validateProxyTarget,
 } from "./proxy.js";
@@ -274,6 +276,48 @@ BLOCKFROST_PROJECT_ID=preprodTestKey1234567890
         contentType: "application/cbor",
         bodyBytes: 4,
       });
+
+      // Profile selector endpoints: list available deployments/<name>.json profiles and fetch by ?profile=
+      const profilesRes = await fetch(`${base}/api/deployments`);
+      expect(profilesRes.status).toBe(200);
+      expect(await profilesRes.json()).toEqual({
+        profiles: ["preprod"],
+        defaultProfile: "preprod",
+      });
+
+      writeFileSync(
+        join(repo, "deployments", "pilot-ops.json"),
+        JSON.stringify({ network: "preprod", locker: { hash: "ef01" }, profile: "pilot-ops" }),
+      );
+      const profilesAfterRes = await fetch(`${base}/api/deployments`);
+      expect(profilesAfterRes.status).toBe(200);
+      expect(await profilesAfterRes.json()).toEqual({
+        profiles: ["preprod", "pilot-ops"],
+        defaultProfile: "preprod",
+      });
+
+      const selectedRes = await fetch(`${base}/api/deployment?profile=pilot-ops`);
+      expect(selectedRes.status).toBe(200);
+      expect(await selectedRes.json()).toEqual({
+        network: "preprod",
+        locker: { hash: "ef01" },
+        profile: "pilot-ops",
+      });
+
+      // Reject path traversal & unknown deployment profiles without leaking secrets
+      const traversalRes = await fetch(`${base}/api/deployment?profile=../off-chain/.env.local`);
+      expect(traversalRes.status).toBe(400);
+
+      const missingRes = await fetch(`${base}/api/deployment?profile=does-not-exist`);
+      expect(missingRes.status).toBe(404);
+
+      expect(listDeploymentProfiles(join(repo, "deployments"))).toEqual([
+        "preprod",
+        "pilot-ops",
+      ]);
+      expect(() =>
+        resolveDeploymentProfileFile(join(repo, "deployments"), "../../etc/passwd"),
+      ).toThrow(/invalid deployment profile/i);
     } finally {
       await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
     }

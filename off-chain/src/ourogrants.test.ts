@@ -9,6 +9,7 @@ import { toScriptRef } from "@meshsdk/core-cst";
 import { describe, expect, it } from "vitest";
 
 import {
+  accountingMetadataParts,
   chunkReferenceScripts,
   claimStreamParts,
   computeRecoveryValidFrom,
@@ -17,12 +18,15 @@ import {
   DEFAULT_WALLET_TOKEN_NAME,
   deriveTreasuryScripts,
   earliestRecoverySlotStart,
+  formatAccountingMetadataValue,
   getStreamGuardCode,
   hasOuroGrantsBlueprint,
   launchTreasurySettingsParts,
   MAX_BATCH_STREAMS,
   milestoneTrancheSpecs,
   mintTreasuryWalletParts,
+  OUROGRANTS_ACCOUNTING_METADATA_LABEL,
+  parseAccountingMetadata,
   payrollRunSpecs,
   publishReferenceScriptsParts,
   recoverStreamParts,
@@ -578,4 +582,151 @@ describe("OuroGrants off-chain unit tests", () => {
       ).toThrow(/validity upper bound/);
     },
   );
+
+  it("formats, chunks (>64 UTF-8 bytes), parses, and attaches optional public accounting metadata (label 67400)", () => {
+    expect(OUROGRANTS_ACCOUNTING_METADATA_LABEL).toBe(67400);
+    expect(formatAccountingMetadataValue(undefined)).toBeNull();
+    expect(formatAccountingMetadataValue({ program: "   ", memo: "" })).toBeNull();
+    expect(accountingMetadataParts({ category: "   " })).toEqual([]);
+
+    const longMemo =
+      "Milestone 2 engineering sprint payout with an extended UTF-8 memo exceeding 64 bytes on Cardano.";
+    const formatted = formatAccountingMetadataValue({
+      program: "  Builder Grants Q4 ",
+      category: "DevX Infrastructure",
+      memo: longMemo,
+      evidenceHash: "sha256:9f86d081884c7d659a2feaa0c55ad015",
+    });
+    expect(formatted).not.toBeNull();
+    expect(formatted!.program).toBe("Builder Grants Q4");
+    expect(Array.isArray(formatted!.memo)).toBe(true);
+    for (const chunk of formatted!.memo as string[]) {
+      expect(new TextEncoder().encode(chunk).length).toBeLessThanOrEqual(64);
+    }
+
+    expect(parseAccountingMetadata(formatted)).toEqual({
+      program: "Builder Grants Q4",
+      category: "DevX Infrastructure",
+      memo: longMemo,
+      evidenceHash: "sha256:9f86d081884c7d659a2feaa0c55ad015",
+    });
+
+    if (!bundled) return;
+
+    const derived = deriveTreasuryScripts({
+      settingsSeedUtxo: SEED_A.input,
+      walletSeedUtxo: SEED_B.input,
+      admin: ADMIN_CRED,
+      locker: LOCKER_CRED,
+      intervalMs: 60_000,
+      maxPeriodSpend: 50_000_000n,
+      maxRelease: 20_000_000n,
+      minDurationMs: 10_000,
+      minGraceMs: 5_000,
+      networkId: 0,
+    });
+    const baseTreasury = {
+      networkId: derived.networkId,
+      scripts: derived.scripts,
+      hashes: derived.hashes,
+      locker: LOCKER_CRED,
+      intervalMs: 60_000,
+      maxPeriodSpend: 50_000_000n,
+      maxRelease: 20_000_000n,
+      minDurationMs: 10_000,
+      minGraceMs: 5_000,
+      settingsUtxo: SEED_A,
+      walletUtxo: {
+        input: { txHash: "c".repeat(64), outputIndex: 0 },
+        output: {
+          address: derived.addresses.walletAddress,
+          amount: [
+            { unit: "lovelace", quantity: "40000000" },
+            {
+              unit: derived.hashes.walletHash + DEFAULT_WALLET_TOKEN_NAME,
+              quantity: "1",
+            },
+          ],
+        },
+      },
+      walletDatum: derived.initialWalletDatum,
+      periodState: derived.initialPeriodState,
+    };
+
+    const singleWithMeta = releaseStreamParts({
+      treasury: baseTreasury,
+      beneficiary: BENEFICIARY_CRED,
+      amountLovelace: 3_000_000n,
+      signerKeyHashes: [HASH_A, HASH_B],
+      validFrom: 1_700_000_000_000,
+      validUntil: 1_700_000_020_000,
+      periodEnd: 1_700_000_060_000,
+      durationMs: 10_000,
+      graceMs: 5_000,
+      accountingMetadata: {
+        program: "Core Tooling",
+        category: "Infrastructure",
+        memo: longMemo,
+      },
+    });
+    const flatSingleParts = singleWithMeta.parts.flat();
+    const metaParts = flatSingleParts.filter(
+      (part) => part.kind === "metadata",
+    );
+    expect(metaParts).toHaveLength(1);
+    expect(metaParts[0]).toMatchObject({
+      kind: "metadata",
+      metadataLabel: String(OUROGRANTS_ACCOUNTING_METADATA_LABEL),
+    });
+
+    const singleWithoutMeta = releaseStreamParts({
+      treasury: baseTreasury,
+      beneficiary: BENEFICIARY_CRED,
+      amountLovelace: 3_000_000n,
+      signerKeyHashes: [HASH_A, HASH_B],
+      validFrom: 1_700_000_000_000,
+      validUntil: 1_700_000_020_000,
+      periodEnd: 1_700_000_060_000,
+      durationMs: 10_000,
+      graceMs: 5_000,
+    });
+    expect(
+      singleWithoutMeta.parts.flat().some((part) => part.kind === "metadata"),
+    ).toBe(false);
+
+    const batchWithMeta = releaseBatchParts({
+      treasury: baseTreasury,
+      streams: [
+        {
+          beneficiary: BENEFICIARY_CRED,
+          amountLovelace: 2_000_000n,
+          durationMs: 10_000,
+          graceMs: 5_000,
+        },
+        {
+          beneficiary: ADMIN_CRED,
+          amountLovelace: 2_500_000n,
+          durationMs: 10_000,
+          graceMs: 5_000,
+        },
+      ],
+      signerKeyHashes: [HASH_A, HASH_B],
+      validFrom: 1_700_000_000_000,
+      validUntil: 1_700_000_020_000,
+      periodEnd: 1_700_000_060_000,
+      accountingMetadata: {
+        program: "Payroll Sprint 4",
+        category: "Contributors",
+        evidenceHash: "sha256:beef",
+      },
+    });
+    const batchMetaParts = batchWithMeta.parts
+      .flat()
+      .filter((part) => part.kind === "metadata");
+    expect(batchMetaParts).toHaveLength(1);
+    expect(batchMetaParts[0]).toMatchObject({
+      kind: "metadata",
+      metadataLabel: String(OUROGRANTS_ACCOUNTING_METADATA_LABEL),
+    });
+  });
 });

@@ -8,11 +8,13 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   decodeLiveSettingsConfigFromUtxo,
   decodeLiveWalletDatumFromUtxo,
+  loadDeploymentProfileManifest,
   loadPreprodManifest,
   parseAdaToLovelace,
   parseDurationMinutesToMs,
   parseReleaseCliArgs,
   RELEASE_CLI_GRACE_MS,
+  resolveDeploymentProfilePath,
   validatePreprodBeneficiaryAddress,
 } from "./release.js";
 
@@ -124,5 +126,64 @@ describe("just release CLI validation and manifest state helpers", () => {
       manifest.scriptHashes.periodLimit,
       manifest.scriptHashes.streamGuard,
     ]);
+  });
+
+  it("parses optional --profile and public accounting metadata CLI flags", () => {
+    const parsed = parseReleaseCliArgs([
+      KEY_ADDR,
+      "10",
+      "120",
+      "--profile",
+      "staging-demo",
+      "--program=Ecosystem Grants 2026",
+      "--category",
+      "Developer Tooling",
+      "--memo",
+      "Milestone 1 delivery",
+      "--evidence-hash=sha256:abc123",
+      "--yes",
+    ]);
+
+    expect(parsed.profile).toBe("staging-demo");
+    expect(parsed.yes).toBe(true);
+    expect(parsed.accountingMetadata).toEqual({
+      program: "Ecosystem Grants 2026",
+      category: "Developer Tooling",
+      memo: "Milestone 1 delivery",
+      evidenceHash: "sha256:abc123",
+    });
+
+    const plain = parseReleaseCliArgs([KEY_ADDR, "5", "60"]);
+    expect(plain.profile).toBeUndefined();
+    expect(plain.accountingMetadata).toBeUndefined();
+  });
+
+  it("loads named deployment profile manifests and rejects path traversal names", () => {
+    const dir = mkdtempSync(join(tmpdir(), "og-prof-"));
+    tempDirs.push(dir);
+    const validManifest = JSON.parse(
+      JSON.stringify(loadPreprodManifest(resolve("..", "deployments", "preprod.json"))),
+    );
+    writeFileSync(join(dir, "preprod.json"), JSON.stringify(validManifest));
+    writeFileSync(
+      join(dir, "grants-pilot.json"),
+      JSON.stringify({ ...validManifest, profile: "grants-pilot" }),
+    );
+
+    expect(resolveDeploymentProfilePath(dir, "grants-pilot")).toBe(
+      resolve(dir, "grants-pilot.json"),
+    );
+    const loaded = loadDeploymentProfileManifest(dir, "grants-pilot");
+    expect(loaded.network).toBe("preprod");
+
+    expect(() => resolveDeploymentProfilePath(dir, "../secrets")).toThrow(
+      /invalid deployment profile/i,
+    );
+    expect(() => resolveDeploymentProfilePath(dir, "a/b")).toThrow(
+      /invalid deployment profile/i,
+    );
+    expect(() => parseReleaseCliArgs([KEY_ADDR, "5", "60", "--profile", "../bad"])).toThrow(
+      /invalid deployment profile/i,
+    );
   });
 });

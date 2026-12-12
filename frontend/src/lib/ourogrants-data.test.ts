@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   classifyProtocolTransaction,
+  computeCategorySpendSummary,
   computePeriodUsage,
   computeVestedQuantity,
   computeVerifiedStreamTotals,
@@ -10,7 +11,9 @@ import {
   decodeWalletDatum,
   type DeploymentManifest,
   didTxSpendTreasuryNft,
+  extractAccountingMetadata,
   filterStreamsByLocker,
+  OUROGRANTS_ACCOUNTING_METADATA_LABEL,
   parseStreamHash,
   streamHashHref,
 } from "./ourogrants-data.js";
@@ -412,5 +415,202 @@ describe("OuroGrants Preprod CBOR decoders and chain-time state math", () => {
     expect(parseStreamHash("#stream=short#0")).toBeNull();
     expect(parseStreamHash("#other=123")).toBeNull();
     expect(parseStreamHash("")).toBeNull();
+  });
+
+  it("extracts label 67400 accounting metadata (including chunked memos) and aggregates only verified category spend", () => {
+    const parsed = extractAccountingMetadata([
+      { label: "674", json_metadata: { msg: ["unrelated CIP-20"] } },
+      {
+        label: OUROGRANTS_ACCOUNTING_METADATA_LABEL,
+        json_metadata: {
+          program: "  Core Protocol Q4 ",
+          category: "Infrastructure",
+          memo: [
+            "Long multi-chunk accounting memo exceeding 64 bytes on Cardano ",
+            "for batch milestone #1 settlement.",
+          ],
+          evidence_hash: "sha256:deadbeef",
+        },
+      },
+    ]);
+    expect(parsed).toEqual({
+      program: "Core Protocol Q4",
+      category: "Infrastructure",
+      memo: "Long multi-chunk accounting memo exceeding 64 bytes on Cardano for batch milestone #1 settlement.",
+      evidenceHash: "sha256:deadbeef",
+    });
+    expect(extractAccountingMetadata([{ label: "67400", json_metadata: {} }])).toBeNull();
+
+    const verifiedInfraHash = "a".repeat(64);
+    const verifiedUncatHash = "b".repeat(64);
+    const spoofedInfraHash = "c".repeat(64);
+
+    const metadataByTx = new Map([
+      [
+        verifiedInfraHash,
+        {
+          program: "Core Protocol Q4",
+          category: "Infrastructure",
+          memo: "RPC cluster",
+        },
+      ],
+      [
+        spoofedInfraHash,
+        {
+          program: "Spoofed Program",
+          category: "Infrastructure",
+          memo: "Should never be counted",
+        },
+      ],
+    ]);
+
+    const { streams } = filterStreamsByLocker(
+      [
+        {
+          tx_hash: verifiedInfraHash,
+          output_index: 0,
+          amount: [{ unit: "lovelace", quantity: "5000000" }],
+          inline_datum: PREPROD_VESTING_DATUM_HEX,
+        },
+        {
+          tx_hash: spoofedInfraHash,
+          output_index: 0,
+          amount: [{ unit: "lovelace", quantity: "99000000" }],
+          inline_datum: PREPROD_VESTING_DATUM_HEX,
+        },
+      ],
+      MANIFEST.locker,
+      1_797_002_432_000 + 60_000,
+      new Set([verifiedInfraHash]),
+      metadataByTx,
+    );
+
+    const verifiedRelEvent = classifyProtocolTransaction(
+      verifiedInfraHash,
+      { hash: verifiedInfraHash, block_height: 100, block_time: 1_797_002_400 },
+      {
+        hash: verifiedInfraHash,
+        inputs: [
+          {
+            address: MANIFEST.scriptAddresses.wallet,
+            output_index: 0,
+            amount: [
+              { unit: "lovelace", quantity: "17000000" },
+              { unit: MANIFEST.walletNftUnit, quantity: "1" },
+            ],
+          },
+        ],
+        outputs: [
+          {
+            address: MANIFEST.scriptAddresses.vesting,
+            output_index: 0,
+            amount: [{ unit: "lovelace", quantity: "5000000" }],
+            inline_datum: PREPROD_VESTING_DATUM_HEX,
+          },
+          {
+            address: MANIFEST.scriptAddresses.wallet,
+            output_index: 1,
+            amount: [
+              { unit: "lovelace", quantity: "12000000" },
+              { unit: MANIFEST.walletNftUnit, quantity: "1" },
+            ],
+            inline_datum: PREPROD_WALLET_DATUM_HEX,
+          },
+        ],
+      },
+      MANIFEST,
+      new Set([verifiedInfraHash]),
+      metadataByTx,
+    )!;
+
+    const verifiedUncatEvent = classifyProtocolTransaction(
+      verifiedUncatHash,
+      { hash: verifiedUncatHash, block_height: 101, block_time: 1_797_002_410 },
+      {
+        hash: verifiedUncatHash,
+        inputs: [
+          {
+            address: MANIFEST.scriptAddresses.wallet,
+            output_index: 0,
+            amount: [
+              { unit: "lovelace", quantity: "12000000" },
+              { unit: MANIFEST.walletNftUnit, quantity: "1" },
+            ],
+          },
+        ],
+        outputs: [
+          {
+            address: MANIFEST.scriptAddresses.vesting,
+            output_index: 0,
+            amount: [{ unit: "lovelace", quantity: "3000000" }],
+            inline_datum: PREPROD_VESTING_DATUM_HEX,
+          },
+          {
+            address: MANIFEST.scriptAddresses.wallet,
+            output_index: 1,
+            amount: [
+              { unit: "lovelace", quantity: "9000000" },
+              { unit: MANIFEST.walletNftUnit, quantity: "1" },
+            ],
+            inline_datum: PREPROD_WALLET_DATUM_HEX,
+          },
+        ],
+      },
+      MANIFEST,
+      new Set([verifiedUncatHash]),
+      metadataByTx,
+    )!;
+
+    const spoofedRelEvent = classifyProtocolTransaction(
+      spoofedInfraHash,
+      { hash: spoofedInfraHash, block_height: 102, block_time: 1_797_002_420 },
+      {
+        hash: spoofedInfraHash,
+        inputs: [
+          {
+            address: MANIFEST.scriptAddresses.wallet,
+            output_index: 0,
+            amount: [{ unit: "lovelace", quantity: "99000000" }],
+          },
+        ],
+        outputs: [
+          {
+            address: MANIFEST.scriptAddresses.vesting,
+            output_index: 0,
+            amount: [{ unit: "lovelace", quantity: "99000000" }],
+            inline_datum: PREPROD_VESTING_DATUM_HEX,
+          },
+        ],
+      },
+      MANIFEST,
+      new Set([verifiedInfraHash]),
+      metadataByTx,
+    )!;
+
+    const summary = computeCategorySpendSummary(streams, [
+      verifiedRelEvent,
+      verifiedUncatEvent,
+      spoofedRelEvent,
+    ]);
+    expect(summary).toEqual([
+      {
+        category: "Infrastructure",
+        programs: ["Core Protocol Q4"],
+        releasedLovelace: 5_000_000n,
+        releaseCount: 1,
+        activeLockedLovelace: 5_000_000n,
+        activeVestedLovelace: 2_500_000n,
+        activeStreamCount: 1,
+      },
+      {
+        category: "Uncategorized",
+        programs: [],
+        releasedLovelace: 3_000_000n,
+        releaseCount: 1,
+        activeLockedLovelace: 0n,
+        activeVestedLovelace: 0n,
+        activeStreamCount: 0,
+      },
+    ]);
   });
 });
