@@ -60,6 +60,27 @@ async function readRequestBody(
   return Buffer.concat(chunks);
 }
 
+const ALLOWED_GET_PREFIXES = new Set([
+  "addresses",
+  "utxos",
+  "blocks",
+  "txs",
+  "epochs",
+  "scripts",
+  "assets",
+  "accounts",
+]);
+
+const ALLOWED_POST_PATHS = new Set([
+  "tx/submit",
+  "utils/txs/evaluate",
+  "utils/txs/evaluate/utxos",
+]);
+
+export type ProxyValidationResult =
+  | { ok: true; subpath: string }
+  | { ok: false; status: number; error: string };
+
 export function sanitizeProxyPath(rawSubpath: string): string | null {
   const normalized = rawSubpath.replace(/^\/+/, "");
   if (!normalized) return null;
@@ -73,6 +94,48 @@ export function sanitizeProxyPath(rawSubpath: string): string | null {
     return null;
   }
   return normalized;
+}
+
+export function validateProxyTarget(
+  method: string,
+  rawSubpath: string,
+  rawSearch = "",
+): ProxyValidationResult {
+  if (method !== "GET" && method !== "POST") {
+    return {
+      ok: false,
+      status: 405,
+      error: `Method ${method} not allowed on Blockfrost proxy`,
+    };
+  }
+
+  const cleanPath = sanitizeProxyPath(rawSubpath);
+  const cleanSearch = rawSearch ? sanitizeProxyPath("?" + rawSearch.replace(/^\?/, "")) : "";
+  if (!cleanPath || (rawSearch && !cleanSearch)) {
+    return { ok: false, status: 400, error: "Invalid proxy path" };
+  }
+
+  const normalizedPath = cleanPath.replace(/\/+$/, "");
+  if (method === "GET") {
+    const firstSegment = normalizedPath.split("/")[0] ?? "";
+    if (!ALLOWED_GET_PREFIXES.has(firstSegment)) {
+      return {
+        ok: false,
+        status: 403,
+        error: `GET path "${normalizedPath}" is not allowlisted`,
+      };
+    }
+    return { ok: true, subpath: normalizedPath + rawSearch };
+  }
+
+  if (rawSearch || !ALLOWED_POST_PATHS.has(normalizedPath)) {
+    return {
+      ok: false,
+      status: 403,
+      error: `POST path "${normalizedPath}" is not allowlisted`,
+    };
+  }
+  return { ok: true, subpath: normalizedPath };
 }
 
 function resolveStaticAsset(
@@ -131,8 +194,13 @@ export function createFrontendServer(opts: FrontendServerOptions): Server {
       }
 
       if (url.pathname === "/api/blockfrost" || url.pathname.startsWith("/api/blockfrost/")) {
-        if (method !== "GET" && method !== "POST") {
-          sendJson(res, 405, { error: `Method ${method} not allowed` });
+        const validation = validateProxyTarget(
+          method,
+          url.pathname.slice("/api/blockfrost".length),
+          url.search,
+        );
+        if (!validation.ok) {
+          sendJson(res, validation.status, { error: validation.error });
           return;
         }
         if (!opts.config.upstream) {
@@ -143,15 +211,7 @@ export function createFrontendServer(opts: FrontendServerOptions): Server {
           return;
         }
 
-        const subpath = sanitizeProxyPath(
-          url.pathname.slice("/api/blockfrost".length) + url.search,
-        );
-        if (!subpath) {
-          sendJson(res, 400, { error: "Invalid proxy path" });
-          return;
-        }
-
-        const targetUrl = `${opts.config.upstream.baseUrl}/${subpath}`;
+        const targetUrl = `${opts.config.upstream.baseUrl}/${validation.subpath}`;
         const forwardHeaders: Record<string, string> = {
           ...opts.config.upstream.headers,
         };

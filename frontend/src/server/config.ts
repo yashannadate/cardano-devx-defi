@@ -156,6 +156,21 @@ function resolveFromSingleSource(
 export interface LoadFrontendConfigOptions {
   repoRoot: string;
   processEnv?: NodeJS.ProcessEnv;
+  allowNonLoopback?: boolean;
+}
+
+export function validateBindHost(
+  host: string,
+  allowNonLoopback = false,
+): string {
+  const isLoopback =
+    host === "127.0.0.1" || host === "localhost" || host === "::1";
+  if ((host === "0.0.0.0" || host === "::" || !isLoopback) && !allowNonLoopback) {
+    throw new Error(
+      `Refusing to bind frontend server to "${host}". HOST defaults to 127.0.0.1; pass --allow-public-host to allow non-loopback binding.`,
+    );
+  }
+  return host;
 }
 
 export function loadFrontendServerConfig(
@@ -183,8 +198,8 @@ export function loadFrontendServerConfig(
   const port = Number.isInteger(portRaw) && portRaw >= 0 && portRaw <= 65535
     ? portRaw
     : 4173;
-  const host =
-    procVars.HOST || frontendEnvLocal.HOST || "127.0.0.1";
+  const rawHost = procVars.HOST || frontendEnvLocal.HOST || "127.0.0.1";
+  const host = validateBindHost(rawHost, opts.allowNonLoopback ?? false);
 
   const candidateSources: Array<{ name: string; vars: Record<string, string> }> = [
     { name: "environment", vars: procVars },

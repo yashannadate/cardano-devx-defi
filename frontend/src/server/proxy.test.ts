@@ -5,8 +5,16 @@ import { join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { loadFrontendServerConfig, parseAllowlistedEnvText } from "./config.js";
-import { createFrontendServer, sanitizeProxyPath } from "./proxy.js";
+import {
+  loadFrontendServerConfig,
+  parseAllowlistedEnvText,
+  validateBindHost,
+} from "./config.js";
+import {
+  createFrontendServer,
+  sanitizeProxyPath,
+  validateProxyTarget,
+} from "./proxy.js";
 
 const tempDirs: string[] = [];
 
@@ -99,14 +107,57 @@ BLOCKFROST_PROJECT_ID=preprodTestKey1234567890
     expect(fromEnv.upstream?.baseUrl).toContain("dmtr_override_123");
   });
 
-  it("rejects unsafe proxy paths", () => {
+  it("rejects unsafe proxy paths and enforces GET/POST endpoint allowlists", () => {
     expect(sanitizeProxyPath("/blocks/latest")).toBe("blocks/latest");
     expect(sanitizeProxyPath("../etc/passwd")).toBeNull();
     expect(sanitizeProxyPath("https://evil.com/blocks")).toBeNull();
     expect(sanitizeProxyPath("foo@evil.com")).toBeNull();
+
+    expect(validateProxyTarget("GET", "/blocks/latest")).toEqual({
+      ok: true,
+      subpath: "blocks/latest",
+    });
+    expect(validateProxyTarget("GET", "/addresses/addr_test1/utxos")).toEqual({
+      ok: true,
+      subpath: "addresses/addr_test1/utxos",
+    });
+    expect(validateProxyTarget("POST", "/tx/submit")).toEqual({
+      ok: true,
+      subpath: "tx/submit",
+    });
+    expect(validateProxyTarget("POST", "/utils/txs/evaluate")).toEqual({
+      ok: true,
+      subpath: "utils/txs/evaluate",
+    });
+    expect(validateProxyTarget("POST", "/utils/txs/evaluate/utxos")).toEqual({
+      ok: true,
+      subpath: "utils/txs/evaluate/utxos",
+    });
+
+    const badGet = validateProxyTarget("GET", "/metrics");
+    expect(badGet).toMatchObject({ ok: false, status: 403 });
+    const badPost = validateProxyTarget("POST", "/blocks/latest");
+    expect(badPost).toMatchObject({ ok: false, status: 403 });
+    const badMethod = validateProxyTarget("DELETE", "/blocks/latest");
+    expect(badMethod).toMatchObject({ ok: false, status: 405 });
   });
 
-  it("serves health, deployment manifest, and proxies GET/POST with server-side project_id", async () => {
+  it("defaults HOST to 127.0.0.1 and refuses 0.0.0.0 without --allow-public-host", () => {
+    const repo = makeTempRepo();
+    const defaultCfg = loadFrontendServerConfig({ repoRoot: repo, processEnv: {} });
+    expect(defaultCfg.host).toBe("127.0.0.1");
+
+    expect(() =>
+      loadFrontendServerConfig({
+        repoRoot: repo,
+        processEnv: { HOST: "0.0.0.0" },
+      }),
+    ).toThrow(/0\.0\.0\.0/);
+
+    expect(validateBindHost("0.0.0.0", true)).toBe("0.0.0.0");
+  });
+
+  it("serves health, deployment manifest, proxies allowlisted GET/POST, and blocks disallowed routes/methods", async () => {
     const repo = makeTempRepo();
     writeFileSync(
       join(repo, "frontend", ".env.local"),
@@ -181,7 +232,34 @@ BLOCKFROST_PROJECT_ID=preprodTestKey1234567890
       });
       expect(submitRes.status).toBe(200);
 
-      expect(seenCalls).toHaveLength(2);
+      const evalRes = await fetch(`${base}/api/blockfrost/utils/txs/evaluate`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ cbor: "80" }),
+      });
+      expect(evalRes.status).toBe(200);
+
+      // Rejected path (disallowed Blockfrost endpoint) must not hit upstream
+      const rejectedPathRes = await fetch(`${base}/api/blockfrost/metrics`);
+      expect(rejectedPathRes.status).toBe(403);
+
+      // Rejected method on allowlisted GET path must return 403 / 405 and not hit upstream
+      const rejectedPostRes = await fetch(`${base}/api/blockfrost/blocks/latest`, {
+        method: "POST",
+        body: "{}",
+      });
+      expect(rejectedPostRes.status).toBe(403);
+
+      const rejectedDeleteRes = await fetch(`${base}/api/blockfrost/blocks/latest`, {
+        method: "DELETE",
+      });
+      expect(rejectedDeleteRes.status).toBe(405);
+
+      // Rejected GET on POST-only endpoint must return 403
+      const rejectedGetSubmitRes = await fetch(`${base}/api/blockfrost/tx/submit`);
+      expect(rejectedGetSubmitRes.status).toBe(403);
+
+      expect(seenCalls).toHaveLength(3);
       expect(seenCalls[0]).toEqual({
         url: "https://cardano-preprod.blockfrost.io/api/v0/blocks/latest",
         method: "GET",

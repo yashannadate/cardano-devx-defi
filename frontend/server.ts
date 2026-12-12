@@ -6,8 +6,15 @@ import { createFrontendServer } from "./src/server/proxy.js";
 
 const frontendDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(frontendDir, "..");
+const allowNonLoopback = process.argv.includes("--allow-public-host");
 
-const config = loadFrontendServerConfig({ repoRoot });
+let config;
+try {
+  config = loadFrontendServerConfig({ repoRoot, allowNonLoopback });
+} catch (err) {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exit(1);
+}
 const server = createFrontendServer({
   config,
   clientDistDir: resolve(frontendDir, "dist", "client"),
