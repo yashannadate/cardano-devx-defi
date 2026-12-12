@@ -325,6 +325,38 @@ h3 {
   border-color: #754e1a;
 }
 
+.pill-row,
+.badge-group {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+
+.status-verified {
+  background: #0d2b1d;
+  color: #6ee7a8;
+  border-color: #21593c;
+}
+
+.status-unverified,
+.pill-unverified {
+  background: #2d1414;
+  color: #fca5a5;
+  border-color: #7f1d1d;
+}
+
+.stream-unverified,
+.timeline-unverified {
+  border-color: #642323;
+  background: #170f14;
+}
+
+.unverified-note {
+  margin: 0.6rem 0 0;
+  color: #fca5a5;
+}
+
 .timeline-item {
   display: grid;
   grid-template-columns: minmax(175px, 220px) 1fr auto;

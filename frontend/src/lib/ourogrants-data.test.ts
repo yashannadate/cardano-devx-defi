@@ -4,10 +4,12 @@ import {
   classifyProtocolTransaction,
   computePeriodUsage,
   computeVestedQuantity,
+  computeVerifiedStreamTotals,
   decodeSettingsDatum,
   decodeVestingDatum,
   decodeWalletDatum,
   type DeploymentManifest,
+  didTxSpendTreasuryNft,
   filterStreamsByLocker,
 } from "./ourogrants-data.js";
 
@@ -167,13 +169,21 @@ describe("OuroGrants Preprod CBOR decoders and chain-time state math", () => {
       "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     );
     const midpointMs = 1_797_002_432_000 + 60_000;
+    const verifiedTxHash = "1".repeat(64);
+    const spoofedTxHash = "5".repeat(64);
 
     const { streams, ignoredCount } = filterStreamsByLocker(
       [
         {
-          tx_hash: "1".repeat(64),
+          tx_hash: verifiedTxHash,
           output_index: 0,
           amount: [{ unit: "lovelace", quantity: "5000000" }],
+          inline_datum: PREPROD_VESTING_DATUM_HEX,
+        },
+        {
+          tx_hash: spoofedTxHash,
+          output_index: 0,
+          amount: [{ unit: "lovelace", quantity: "9000000" }],
           inline_datum: PREPROD_VESTING_DATUM_HEX,
         },
         {
@@ -197,18 +207,92 @@ describe("OuroGrants Preprod CBOR decoders and chain-time state math", () => {
       ],
       MANIFEST.locker,
       midpointMs,
+      new Set([verifiedTxHash]),
     );
 
     expect(ignoredCount).toBe(3);
-    expect(streams).toHaveLength(1);
-    expect(streams[0]!.outRef).toBe(`${"1".repeat(64)}#0`);
+    expect(streams).toHaveLength(2);
+    expect(streams[0]!.outRef).toBe(`${verifiedTxHash}#0`);
+    expect(streams[0]!.verified).toBe(true);
     expect(streams[0]!.vestedLovelace).toBe(2_500_000n);
     expect(streams[0]!.claimableNowLovelace).toBe(2_500_000n);
     expect(streams[0]!.vestedPercent).toBe(50);
     expect(streams[0]!.status).toBe("Vesting");
 
+    // Spoofed stream with our locker stays "unverified" and is excluded from totals
+    expect(streams[1]!.outRef).toBe(`${spoofedTxHash}#0`);
+    expect(streams[1]!.verified).toBe(false);
+
+    const totals = computeVerifiedStreamTotals(streams);
+    expect(totals).toEqual({
+      verifiedCount: 1,
+      unverifiedCount: 1,
+      verifiedLockedLovelace: 5_000_000n,
+      verifiedVestedLovelace: 2_500_000n,
+      verifiedClaimableLovelace: 2_500_000n,
+    });
+
     expect(computeVestedQuantity(5_000_000n, 1_797_002_432_000, 1_797_002_552_000, 1_797_002_432_000)).toBe(0n);
     expect(computeVestedQuantity(5_000_000n, 1_797_002_432_000, 1_797_002_552_000, 1_797_002_552_000)).toBe(5_000_000n);
+  });
+
+  it("marks spoofed streams and spoofed claims/deposits without WALLET NFT input as unverified", () => {
+    const spoofedTx = {
+      hash: "9".repeat(64),
+      inputs: [
+        {
+          // Attacker spends from a non-NFT UTxO (or even a fake UTxO at wallet address without WALLET NFT)
+          address: MANIFEST.scriptAddresses.wallet,
+          output_index: 0,
+          amount: [{ unit: "lovelace", quantity: "10000000" }],
+        },
+      ],
+      outputs: [
+        {
+          address: MANIFEST.scriptAddresses.vesting,
+          output_index: 0,
+          amount: [{ unit: "lovelace", quantity: "5000000" }],
+          inline_datum: PREPROD_VESTING_DATUM_HEX,
+        },
+      ],
+    };
+
+    expect(didTxSpendTreasuryNft(spoofedTx, MANIFEST)).toBe(false);
+
+    const spoofedEvent = classifyProtocolTransaction(
+      spoofedTx.hash,
+      { hash: spoofedTx.hash, block_height: 5520001, block_time: 1797003000 },
+      spoofedTx,
+      MANIFEST,
+      new Set([MANIFEST.transactions.release]),
+    );
+    expect(spoofedEvent).not.toBeNull();
+    expect(spoofedEvent!.verified).toBe(false);
+
+    // Claiming a spoofed stream (within claim window <= recovery_time) is also marked unverified with no verified delta
+    const spoofedClaim = classifyProtocolTransaction(
+      "8".repeat(64),
+      { hash: "8".repeat(64), block_height: 5520002, block_time: 1797002560 },
+      {
+        hash: "8".repeat(64),
+        inputs: [
+          {
+            tx_hash: spoofedTx.hash,
+            address: MANIFEST.scriptAddresses.vesting,
+            output_index: 0,
+            amount: [{ unit: "lovelace", quantity: "5000000" }],
+            inline_datum: PREPROD_VESTING_DATUM_HEX,
+          },
+        ],
+        outputs: [],
+      },
+      MANIFEST,
+      new Set([MANIFEST.transactions.release]),
+    );
+    expect(spoofedClaim).not.toBeNull();
+    expect(spoofedClaim!.kind).toBe("Claim Stream");
+    expect(spoofedClaim!.verified).toBe(false);
+    expect(spoofedClaim!.lovelaceDelta).toBeUndefined();
   });
 
   it("computes active period usage and period rollover from chain time", () => {
@@ -244,6 +328,36 @@ describe("OuroGrants Preprod CBOR decoders and chain-time state math", () => {
   });
 
   it("classifies protocol events and ignores unrelated vesting transactions", () => {
+    const relTx = {
+      hash: MANIFEST.transactions.release,
+      inputs: [
+        {
+          address: MANIFEST.scriptAddresses.wallet,
+          output_index: 0,
+          amount: [
+            { unit: "lovelace", quantity: "17000000" },
+            { unit: MANIFEST.walletNftUnit, quantity: "1" },
+          ],
+        },
+      ],
+      outputs: [
+        {
+          address: MANIFEST.scriptAddresses.vesting,
+          output_index: 0,
+          amount: [{ unit: "lovelace", quantity: "5000000" }],
+          inline_datum: PREPROD_VESTING_DATUM_HEX,
+        },
+        {
+          address: MANIFEST.scriptAddresses.wallet,
+          output_index: 1,
+          amount: [
+            { unit: "lovelace", quantity: "12000000" },
+            { unit: MANIFEST.walletNftUnit, quantity: "1" },
+          ],
+          inline_datum: PREPROD_WALLET_DATUM_HEX,
+        },
+      ],
+    };
     const relEvent = classifyProtocolTransaction(
       MANIFEST.transactions.release,
       {
@@ -252,34 +366,13 @@ describe("OuroGrants Preprod CBOR decoders and chain-time state math", () => {
         block_time: 1797002400,
         valid_contract: true,
       },
-      {
-        hash: MANIFEST.transactions.release,
-        inputs: [
-          {
-            address: MANIFEST.scriptAddresses.wallet,
-            output_index: 0,
-            amount: [{ unit: "lovelace", quantity: "17000000" }],
-          },
-        ],
-        outputs: [
-          {
-            address: MANIFEST.scriptAddresses.vesting,
-            output_index: 0,
-            amount: [{ unit: "lovelace", quantity: "5000000" }],
-            inline_datum: PREPROD_VESTING_DATUM_HEX,
-          },
-          {
-            address: MANIFEST.scriptAddresses.wallet,
-            output_index: 1,
-            amount: [{ unit: "lovelace", quantity: "12000000" }],
-            inline_datum: PREPROD_WALLET_DATUM_HEX,
-          },
-        ],
-      },
+      relTx,
       MANIFEST,
+      new Set([MANIFEST.transactions.release]),
     );
     expect(relEvent?.kind).toBe("Release Stream");
     expect(relEvent?.streamRef).toBe(`${MANIFEST.transactions.release}#0`);
+    expect(relEvent?.verified).toBe(true);
 
     // Unrelated tx touching linear_vesting with a different locker is ignored
     const foreignHex = PREPROD_VESTING_DATUM_HEX.replace(

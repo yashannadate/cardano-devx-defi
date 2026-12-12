@@ -304,9 +304,18 @@ export function App() {
             </p>
           </div>
           {dashboard && (
-            <span className="pill">
-              {dashboard.streams.length} active stream(s)
-            </span>
+            <div className="pill-row">
+              <span className="pill">
+                {dashboard.streamTotals.verifiedCount} verified ·{" "}
+                {formatAda(dashboard.streamTotals.verifiedLockedLovelace)} locked ·{" "}
+                {formatAda(dashboard.streamTotals.verifiedVestedLovelace)} vested
+              </span>
+              {dashboard.streamTotals.unverifiedCount > 0 && (
+                <span className="pill pill-unverified">
+                  {dashboard.streamTotals.unverifiedCount} unverified (excluded from totals)
+                </span>
+              )}
+            </div>
           )}
         </div>
 
@@ -329,7 +338,10 @@ export function App() {
         ) : dashboard ? (
           <div className="stream-list">
             {dashboard.streams.map((stream) => (
-              <div className="stream-card" key={stream.outRef}>
+              <div
+                className={`stream-card ${stream.verified ? "" : "stream-unverified"}`}
+                key={stream.outRef}
+              >
                 <div className="stream-top">
                   <div>
                     <a
@@ -347,12 +359,27 @@ export function App() {
                       </span>
                     </div>
                   </div>
-                  <span
-                    className={`status-pill status-${stream.status.toLowerCase().replace(/\s+/g, "-")}`}
-                  >
-                    {stream.status}
-                  </span>
+                  <div className="badge-group">
+                    <span
+                      className={`status-pill ${stream.verified ? "status-verified" : "status-unverified"}`}
+                    >
+                      {stream.verified ? "Verified" : "Unverified"}
+                    </span>
+                    <span
+                      className={`status-pill status-${stream.status.toLowerCase().replace(/\s+/g, "-")}`}
+                    >
+                      {stream.status}
+                    </span>
+                  </div>
                 </div>
+
+                {!stream.verified && (
+                  <p className="unverified-note small">
+                    Unverified stream: the transaction that created this UTxO did
+                    not spend the treasury wallet UTxO carrying the WALLET NFT
+                    (excluded from verified totals).
+                  </p>
+                )}
 
                 <div className="progress-track">
                   <div
@@ -416,9 +443,19 @@ export function App() {
         ) : (
           <div className="timeline">
             {dashboard.activity.map((event) => (
-              <div className="timeline-item" key={event.txHash}>
+              <div
+                className={`timeline-item ${event.verified ? "" : "timeline-unverified"}`}
+                key={event.txHash}
+              >
                 <div className="timeline-left">
-                  <span className="event-kind">{event.kind}</span>
+                  <div className="badge-group">
+                    <span className="event-kind">{event.kind}</span>
+                    <span
+                      className={`status-pill ${event.verified ? "status-verified" : "status-unverified"}`}
+                    >
+                      {event.verified ? "Verified" : "Unverified"}
+                    </span>
+                  </div>
                   <div className="small muted">
                     Block #{event.blockHeight} · {formatChainUtc(event.blockTimeMs)}
                   </div>

@@ -169,6 +169,15 @@ export interface StreamViewModel {
   claimableNowLovelace: bigint;
   vestedPercent: number;
   status: StreamStatus;
+  verified: boolean;
+}
+
+export interface VerifiedStreamTotals {
+  verifiedCount: number;
+  unverifiedCount: number;
+  verifiedLockedLovelace: bigint;
+  verifiedVestedLovelace: bigint;
+  verifiedClaimableLovelace: bigint;
 }
 
 export interface PeriodUsageView {
@@ -201,6 +210,7 @@ export interface ActivityEvent {
   lovelaceDelta?: string;
   streamRef?: string;
   validContract?: boolean;
+  verified: boolean;
 }
 
 export interface ReadOnlyDashboardState {
@@ -221,6 +231,7 @@ export interface ReadOnlyDashboardState {
   };
   periodUsage: PeriodUsageView;
   streams: StreamViewModel[];
+  streamTotals: VerifiedStreamTotals;
   ignoredVestingUtxoCount: number;
   activity: ActivityEvent[];
 }
@@ -384,10 +395,24 @@ export function lovelaceFromAmount(amount: BlockfrostAssetAmount[]): bigint {
   return ada ? BigInt(ada.quantity) : 0n;
 }
 
+export function didTxSpendTreasuryNft(
+  txUtxos: BlockfrostTxUtxosResponse,
+  manifest: DeploymentManifest,
+): boolean {
+  return txUtxos.inputs.some(
+    (input) =>
+      input.address === manifest.scriptAddresses.wallet &&
+      input.amount.some(
+        (a) => a.unit === manifest.walletNftUnit && a.quantity === "1",
+      ),
+  );
+}
+
 export function computeStreamMetrics(
   utxo: Pick<BlockfrostAddressUtxo, "tx_hash" | "output_index" | "amount">,
   datum: DecodedVestingDatum,
   chainTimeMs: number,
+  verified = false,
 ): StreamViewModel {
   const adaEntry = datum.vesting.find(
     (v) => v.policyId === "" && v.assetName === "",
@@ -436,6 +461,36 @@ export function computeStreamMetrics(
     claimableNowLovelace,
     vestedPercent,
     status,
+    verified,
+  };
+}
+
+export function computeVerifiedStreamTotals(
+  streams: StreamViewModel[],
+): VerifiedStreamTotals {
+  let verifiedCount = 0;
+  let unverifiedCount = 0;
+  let verifiedLockedLovelace = 0n;
+  let verifiedVestedLovelace = 0n;
+  let verifiedClaimableLovelace = 0n;
+
+  for (const s of streams) {
+    if (s.verified) {
+      verifiedCount += 1;
+      verifiedLockedLovelace += s.heldLovelace;
+      verifiedVestedLovelace += s.vestedLovelace;
+      verifiedClaimableLovelace += s.claimableNowLovelace;
+    } else {
+      unverifiedCount += 1;
+    }
+  }
+
+  return {
+    verifiedCount,
+    unverifiedCount,
+    verifiedLockedLovelace,
+    verifiedVestedLovelace,
+    verifiedClaimableLovelace,
   };
 }
 
@@ -443,6 +498,7 @@ export function filterStreamsByLocker(
   vestingUtxos: BlockfrostAddressUtxo[],
   locker: Credential,
   chainTimeMs: number,
+  verifiedCreationTxHashes?: Set<string>,
 ): { streams: StreamViewModel[]; ignoredCount: number } {
   const targetHash = locker.hash.toLowerCase();
   const streams: StreamViewModel[] = [];
@@ -462,13 +518,17 @@ export function filterStreamsByLocker(
         ignoredCount += 1;
         continue;
       }
-      streams.push(computeStreamMetrics(utxo, datum, chainTimeMs));
+      const verified = Boolean(verifiedCreationTxHashes?.has(utxo.tx_hash));
+      streams.push(computeStreamMetrics(utxo, datum, chainTimeMs, verified));
     } catch {
       ignoredCount += 1;
     }
   }
 
-  streams.sort((a, b) => b.datum.startTime - a.datum.startTime);
+  streams.sort((a, b) => {
+    if (a.verified !== b.verified) return a.verified ? -1 : 1;
+    return b.datum.startTime - a.datum.startTime;
+  });
   return { streams, ignoredCount };
 }
 
@@ -603,17 +663,28 @@ export function classifyProtocolTransaction(
   info: BlockfrostTxInfo,
   utxos: BlockfrostTxUtxosResponse,
   manifest: DeploymentManifest,
+  verifiedStreamOriginTxHashes?: Set<string>,
 ): ActivityEvent | null {
   const walletAddr = manifest.scriptAddresses.wallet;
   const settingsAddr = manifest.scriptAddresses.settings;
   const vestingAddr = manifest.scriptAddresses.vesting;
   const refAddr = manifest.scriptAddresses.referenceScriptStore;
   const lockerHash = manifest.locker.hash.toLowerCase();
+  const hasWalletNft = (io: BlockfrostTxIo) =>
+    io.address === walletAddr &&
+    io.amount.some(
+      (a) => a.unit === manifest.walletNftUnit && a.quantity === "1",
+    );
+  const settingsNftUnit = `${manifest.policyIds.settings}73657474696e6773`;
+  const hasSettingsNft = (io: BlockfrostTxIo) =>
+    io.address === settingsAddr &&
+    io.amount.some((a) => a.unit === settingsNftUnit && a.quantity === "1");
 
-  const walletIn = utxos.inputs.find((i) => i.address === walletAddr);
-  const walletOut = utxos.outputs.find((o) => o.address === walletAddr);
-  const settingsIn = utxos.inputs.find((i) => i.address === settingsAddr);
-  const settingsOut = utxos.outputs.find((o) => o.address === settingsAddr);
+  const spentWalletNft = didTxSpendTreasuryNft(utxos, manifest);
+  const walletNftIn = utxos.inputs.find(hasWalletNft);
+  const walletNftOut = utxos.outputs.find(hasWalletNft);
+  const settingsIn = utxos.inputs.find(hasSettingsNft);
+  const settingsOut = utxos.outputs.find(hasSettingsNft);
   const refOuts = utxos.outputs.filter(
     (o) => o.address === refAddr && Boolean(o.reference_script_hash),
   );
@@ -654,10 +725,11 @@ export function classifyProtocolTransaction(
       kind: "Settings Launch",
       summary: `Launched 2-of-${manifest.parameters.walletConfig.members.length} settings NFT`,
       validContract: info.valid_contract,
+      verified: true,
     };
   }
 
-  if (!walletIn && walletOut) {
+  if (!walletNftIn && walletNftOut) {
     return {
       txHash,
       blockHeight: info.block_height,
@@ -665,8 +737,9 @@ export function classifyProtocolTransaction(
       kind: "Wallet Mint & Withdraw-0",
       summary:
         "Minted treasury smart wallet NFT and registered period_limit + stream_guard stake credentials",
-      lovelaceDelta: `+${formatAda(lovelaceFromAmount(walletOut.amount))}`,
+      lovelaceDelta: `+${formatAda(lovelaceFromAmount(walletNftOut.amount))}`,
       validContract: info.valid_contract,
+      verified: true,
     };
   }
 
@@ -678,12 +751,13 @@ export function classifyProtocolTransaction(
       kind: "Publish Ref Scripts",
       summary: `Published ${refOuts.length} Plutus V3 reference script UTxO(s)`,
       validContract: info.valid_contract,
+      verified: true,
     };
   }
 
-  if (walletIn && walletOut) {
-    const inAda = lovelaceFromAmount(walletIn.amount);
-    const outAda = lovelaceFromAmount(walletOut.amount);
+  if (spentWalletNft && walletNftIn && walletNftOut) {
+    const inAda = lovelaceFromAmount(walletNftIn.amount);
+    const outAda = lovelaceFromAmount(walletNftOut.amount);
     const diff = outAda - inAda;
     if (matchingVestingOuts.length > 0) {
       const releasedAda = matchingVestingOuts.reduce(
@@ -700,6 +774,7 @@ export function classifyProtocolTransaction(
         lovelaceDelta: `-${formatAda(-diff)}`,
         streamRef: `${txHash}#${first.output_index}`,
         validContract: info.valid_contract,
+        verified: true,
       };
     }
     if (diff > 0n) {
@@ -711,6 +786,7 @@ export function classifyProtocolTransaction(
         summary: `Deposited ${formatAda(diff)} into smart wallet treasury`,
         lovelaceDelta: `+${formatAda(diff)}`,
         validContract: info.valid_contract,
+        verified: true,
       };
     }
     return {
@@ -720,6 +796,7 @@ export function classifyProtocolTransaction(
       kind: "Treasury Event",
       summary: "Smart wallet UTxO state update",
       validContract: info.valid_contract,
+      verified: true,
     };
   }
 
@@ -734,6 +811,9 @@ export function classifyProtocolTransaction(
     const decoded = decodeVestingDatum(spentIn.inline_datum!);
     const isRecover =
       matchingVestingOuts.length === 0 && blockTimeMs > decoded.recoveryTime;
+    const parentVerified = spentIn.tx_hash
+      ? Boolean(verifiedStreamOriginTxHashes?.has(spentIn.tx_hash))
+      : false;
 
     return {
       txHash,
@@ -745,13 +825,30 @@ export function classifyProtocolTransaction(
         : matchingVestingOuts.length > 0
           ? `Partially claimed ${formatAda(withdrawn)} (${formatAda(contAda)} continuing)`
           : `Fully claimed ${formatAda(withdrawn)} from linear vesting`,
-      lovelaceDelta: formatAda(withdrawn),
+      lovelaceDelta: parentVerified ? formatAda(withdrawn) : undefined,
       streamRef: `${spentIn.tx_hash ?? txHash}#${spentIn.output_index}`,
       validContract: info.valid_contract,
+      verified: parentVerified,
     };
   }
 
-  // Fallback for explicit manifest txs if inputs/datums couldn't be matched directly
+  // Unverified stream output with matching locker created without spending WALLET NFT
+  if (matchingVestingOuts.length > 0) {
+    const first = matchingVestingOuts[0]!;
+    return {
+      txHash,
+      blockHeight: info.block_height,
+      blockTimeMs,
+      kind: "Release Stream",
+      summary:
+        "Unverified stream lock matching locker (creation tx did not spend WALLET NFT)",
+      streamRef: `${txHash}#${first.output_index}`,
+      validContract: info.valid_contract,
+      verified: false,
+    };
+  }
+
+  // Fallback for explicit manifest claim/release txs
   if (
     txHash === manifest.transactions.claim ||
     txHash === manifest.transactions.release
@@ -769,6 +866,7 @@ export function classifyProtocolTransaction(
           ? "Claimed linear vesting stream"
           : "Released linear vesting stream",
       validContract: info.valid_contract,
+      verified: true,
     };
   }
 
@@ -884,31 +982,93 @@ export async function fetchReadOnlyDashboardState(
     chainTimeMs,
   );
 
-  const { streams, ignoredCount } = filterStreamsByLocker(
-    vestingUtxos ?? [],
-    manifest.locker,
-    chainTimeMs,
-  );
-
-  // Scope candidate timeline tx hashes to our treasury, settings, deployment manifest,
-  // and recent vesting txs (filtering vesting txs inside classifyProtocolTransaction).
+  // Scope candidate timeline tx hashes and pre-verify creation txs of any
+  // locker-matching stream UTxOs (both active and recently spent).
   const candidateHashes = new Set<string>(Object.values(manifest.transactions));
   for (const t of walletTxs ?? []) candidateHashes.add(t.tx_hash);
   for (const t of settingsTxs ?? []) candidateHashes.add(t.tx_hash);
   for (const t of (vestingTxs ?? []).slice(0, 15)) candidateHashes.add(t.tx_hash);
 
-  const details = await Promise.all(
+  const lockerMatchedUtxos = (vestingUtxos ?? []).filter((u) => {
+    if (!u.inline_datum) return false;
+    try {
+      const d = decodeVestingDatum(u.inline_datum);
+      return (
+        d.locker.kind === manifest.locker.kind &&
+        d.locker.hash.toLowerCase() === manifest.locker.hash.toLowerCase()
+      );
+    } catch {
+      return false;
+    }
+  });
+  for (const u of lockerMatchedUtxos) candidateHashes.add(u.tx_hash);
+
+  const txRecords = await Promise.all(
     Array.from(candidateHashes).map(async (hash) => {
       try {
-        const { info, utxos } = await getTxCached(hash);
-        return classifyProtocolTransaction(hash, info, utxos, manifest);
+        return { hash, ...(await getTxCached(hash)) };
       } catch {
         return null;
       }
     }),
   );
 
-  const activity = details
+  const resolvedTxs = txRecords.filter(
+    (
+      r,
+    ): r is {
+      hash: string;
+      info: BlockfrostTxInfo;
+      utxos: BlockfrostTxUtxosResponse;
+    } => r !== null,
+  );
+
+  const verifiedOriginTxHashes = new Set<string>();
+  const parentHashesToVerify = new Set<string>();
+  for (const r of resolvedTxs) {
+    if (didTxSpendTreasuryNft(r.utxos, manifest)) {
+      verifiedOriginTxHashes.add(r.hash);
+    }
+    for (const inp of r.utxos.inputs) {
+      if (inp.address === vestingAddr && inp.tx_hash && !verifiedOriginTxHashes.has(inp.tx_hash)) {
+        parentHashesToVerify.add(inp.tx_hash);
+      }
+    }
+  }
+
+  if (parentHashesToVerify.size > 0) {
+    await Promise.all(
+      Array.from(parentHashesToVerify).map(async (pHash) => {
+        try {
+          const parent = await getTxCached(pHash);
+          if (didTxSpendTreasuryNft(parent.utxos, manifest)) {
+            verifiedOriginTxHashes.add(pHash);
+          }
+        } catch {
+          // Ignore unavailable parent tx
+        }
+      }),
+    );
+  }
+
+  const { streams, ignoredCount } = filterStreamsByLocker(
+    vestingUtxos ?? [],
+    manifest.locker,
+    chainTimeMs,
+    verifiedOriginTxHashes,
+  );
+  const streamTotals = computeVerifiedStreamTotals(streams);
+
+  const activity = resolvedTxs
+    .map((r) =>
+      classifyProtocolTransaction(
+        r.hash,
+        r.info,
+        r.utxos,
+        manifest,
+        verifiedOriginTxHashes,
+      ),
+    )
     .filter((e): e is ActivityEvent => e !== null)
     .sort((a, b) => b.blockHeight - a.blockHeight || b.blockTimeMs - a.blockTimeMs);
 
@@ -944,6 +1104,7 @@ export async function fetchReadOnlyDashboardState(
     },
     periodUsage,
     streams,
+    streamTotals,
     ignoredVestingUtxoCount: ignoredCount,
     activity,
   };
