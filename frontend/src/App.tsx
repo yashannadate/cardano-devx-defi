@@ -7,6 +7,7 @@ import {
   getInstalledLaceProvider,
 } from "./lib/claim-prereqs.js";
 import {
+  type AccountingMetadata,
   cardanoscanAddressUrl,
   cardanoscanTxUrl,
   type DeploymentManifest,
@@ -14,6 +15,7 @@ import {
   formatAda,
   formatChainUtc,
   formatDurationMs,
+  OUROGRANTS_ACCOUNTING_METADATA_LABEL,
   parseStreamHash,
   type ReadOnlyDashboardState,
   type ResolvedStreamResult,
@@ -31,10 +33,27 @@ interface HealthResponse {
   message: string | null;
 }
 
+interface DeploymentsListResponse {
+  profiles: string[];
+  defaultProfile: string;
+}
+
+function readInitialProfileParam(): string | null {
+  if (typeof window === "undefined") return null;
+  const param = new URLSearchParams(window.location.search).get("profile")?.trim();
+  return param && /^[a-zA-Z0-9_-]+$/.test(param) ? param : null;
+}
+
 const POLL_INTERVAL_MS = 15_000;
 
 export function App() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [availableProfiles, setAvailableProfiles] = useState<string[]>([]);
+  const [explicitProfile, setExplicitProfile] = useState<string | null>(
+    readInitialProfileParam,
+  );
+  const [defaultProfile, setDefaultProfile] = useState<string>("preprod");
+  const [categoryFilter, setCategoryFilter] = useState<string>("all");
   const [manifest, setManifest] = useState<DeploymentManifest | null>(null);
   const [dashboard, setDashboard] = useState<ReadOnlyDashboardState | null>(null);
   const [loading, setLoading] = useState(true);
@@ -64,6 +83,8 @@ export function App() {
   const hasMalformedStreamHash =
     urlHash.startsWith("#stream=") && !selectedStreamRef;
 
+  const activeProfile = explicitProfile ?? defaultProfile;
+
   const loadAll = useCallback(async (isBackground = false) => {
     if (isBackground) {
       setRefreshing(true);
@@ -71,16 +92,32 @@ export function App() {
       setLoading(true);
     }
     try {
-      const [healthRes, depRes] = await Promise.all([
+      const deploymentUrl = explicitProfile
+        ? `/api/deployment?profile=${encodeURIComponent(explicitProfile)}`
+        : "/api/deployment";
+      const [healthRes, profilesRes, depRes] = await Promise.all([
         fetch("/api/health"),
-        fetch("/api/deployment"),
+        fetch("/api/deployments"),
+        fetch(deploymentUrl),
       ]);
       const healthJson = (await healthRes.json()) as HealthResponse;
       setHealth(healthJson);
 
+      if (profilesRes.ok) {
+        const profilesJson =
+          (await profilesRes.json()) as DeploymentsListResponse;
+        if (Array.isArray(profilesJson.profiles)) {
+          setAvailableProfiles(profilesJson.profiles);
+        }
+        if (profilesJson.defaultProfile) {
+          setDefaultProfile(profilesJson.defaultProfile);
+        }
+      }
+
       if (!depRes.ok) {
+        const profileLabel = explicitProfile ?? "preprod";
         throw new Error(
-          `Deployment manifest missing (${depRes.status}). Ensure deployments/preprod.json exists.`,
+          `Deployment manifest missing (${depRes.status}). Ensure deployments/${profileLabel}.json exists.`,
         );
       }
       const depJson = (await depRes.json()) as DeploymentManifest;
@@ -102,7 +139,7 @@ export function App() {
       setLoading(false);
       setRefreshing(false);
     }
-  }, []);
+  }, [explicitProfile]);
 
   useEffect(() => {
     void loadAll(false);
@@ -271,6 +308,21 @@ export function App() {
     }
   }
 
+  function handleProfileChange(nextProfile: string) {
+    const cleaned = nextProfile.trim();
+    if (!cleaned || cleaned === activeProfile) return;
+    setDashboard(null);
+    setSelectedResolution(null);
+    setCategoryFilter("all");
+    setError(null);
+    setExplicitProfile(cleaned);
+    if (typeof window !== "undefined") {
+      const nextUrl = new URL(window.location.href);
+      nextUrl.searchParams.set("profile", cleaned);
+      window.history.replaceState(null, "", nextUrl.toString());
+    }
+  }
+
   async function handleCopy(label: string, value: string) {
     try {
       await navigator.clipboard.writeText(value);
@@ -291,6 +343,58 @@ export function App() {
     manifest?.parameters.walletConfig.threshold ??
     2;
 
+  const profileChoices = Array.from(
+    new Set([...availableProfiles, activeProfile].filter(Boolean)),
+  );
+  const filteredStreams = dashboard
+    ? categoryFilter === "all"
+      ? dashboard.streams
+      : dashboard.streams.filter(
+          (s) =>
+            (s.accountingMetadata?.category ?? "Uncategorized") ===
+            categoryFilter,
+        )
+    : [];
+  const filteredActivity = dashboard
+    ? categoryFilter === "all"
+      ? dashboard.activity
+      : dashboard.activity.filter(
+          (e) =>
+            (e.accountingMetadata?.category ?? "Uncategorized") ===
+            categoryFilter,
+        )
+    : [];
+
+  function renderAccountingMetaTags(
+    meta: AccountingMetadata | null | undefined,
+    showFullMemo = false,
+  ) {
+    if (!meta) return null;
+    return (
+      <div className="meta-row">
+        {meta.category && (
+          <span className="pill meta-category">Category: {meta.category}</span>
+        )}
+        {meta.program && (
+          <span className="pill meta-program">Program: {meta.program}</span>
+        )}
+        {meta.memo && (
+          <span className="small muted">
+            Memo:{" "}
+            {showFullMemo || meta.memo.length <= 72
+              ? meta.memo
+              : `${meta.memo.slice(0, 72)}…`}
+          </span>
+        )}
+        {meta.evidenceHash && (
+          <span className="small muted mono" title={meta.evidenceHash}>
+            Evidence: {showFullMemo ? meta.evidenceHash : shortenHash(meta.evidenceHash, 10, 8)}
+          </span>
+        )}
+      </div>
+    );
+  }
+
   return (
     <main className="page">
       <header className="hero">
@@ -299,6 +403,22 @@ export function App() {
           <h1>Autonomous Grant Treasury Dashboard</h1>
         </div>
         <div className="hero-actions">
+          <label className="profile-select-wrap">
+            <span className="small muted">Profile</span>
+            <select
+              className="profile-select"
+              aria-label="Deployment profile"
+              value={activeProfile}
+              onChange={(e) => handleProfileChange(e.target.value)}
+              disabled={loading || refreshing}
+            >
+              {profileChoices.map((profile) => (
+                <option key={profile} value={profile}>
+                  deployments/{profile}.json
+                </option>
+              ))}
+            </select>
+          </label>
           <span className={`badge ${health?.configured ? "ok" : "warn"}`}>
             {health
               ? `${network} • ${health.providerMode}`
@@ -543,6 +663,7 @@ export function App() {
                         Recovery: {formatChainUtc(stream.datum.recoveryTime)}
                       </span>
                     </div>
+                    {renderAccountingMetaTags(stream.accountingMetadata, true)}
                   </div>
 
                   {/* Lace CIP-30 Preprod Claim Box */}
@@ -776,6 +897,119 @@ export function App() {
         </article>
       </section>
 
+      {/* Programs & Categories (Public Accounting Visibility) */}
+      <section className="card section-spacer">
+        <div className="section-header">
+          <div>
+            <h2>Programs &amp; Categories (Public Accounting Visibility)</h2>
+            <p className="muted small">
+              Aggregated from optional transaction metadata label{" "}
+              <code>{OUROGRANTS_ACCOUNTING_METADATA_LABEL}</code> across{" "}
+              <strong>verified</strong> treasury releases (WALLET NFT provenance).
+              Metadata is strictly public accounting visibility and is never
+              enforced on-chain; treasury limits are enforced by{" "}
+              <code>lovelace_spending_period_limit</code> and the unit-tested,
+              self-reviewed <code>stream_guard</code> validator.
+            </p>
+          </div>
+          <div className="pill-row">
+            {dashboard && (
+              <span className="pill">
+                {dashboard.categoryBreakdown.length} category bucket(s)
+              </span>
+            )}
+            {categoryFilter !== "all" && (
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => setCategoryFilter("all")}
+              >
+                Show All ({categoryFilter}) ×
+              </button>
+            )}
+          </div>
+        </div>
+
+        {loading && !dashboard ? (
+          <p className="muted">Aggregating transaction accounting metadata...</p>
+        ) : !health?.configured ? (
+          <div className="empty-state">
+            Configure a Preprod provider key in <code>frontend/.env.local</code>{" "}
+            to inspect category &amp; program spend breakdowns.
+          </div>
+        ) : !dashboard || dashboard.categoryBreakdown.length === 0 ? (
+          <div className="empty-state">
+            No verified treasury releases recorded yet for accounting
+            categorization.
+          </div>
+        ) : (
+          <div className="category-table-wrap">
+            <table className="category-table">
+              <thead>
+                <tr>
+                  <th>Category</th>
+                  <th>Programs</th>
+                  <th>Verified Releases</th>
+                  <th>Active Locked</th>
+                  <th>Active Vested</th>
+                </tr>
+              </thead>
+              <tbody>
+                {dashboard.categoryBreakdown.map((row) => {
+                  const isSelected = categoryFilter === row.category;
+                  return (
+                    <tr
+                      key={row.category}
+                      className={isSelected ? "category-row-active" : ""}
+                    >
+                      <td>
+                        <button
+                          type="button"
+                          className={`category-filter-btn ${isSelected ? "active" : ""}`}
+                          onClick={() =>
+                            setCategoryFilter((prev) =>
+                              prev === row.category ? "all" : row.category,
+                            )
+                          }
+                        >
+                          {row.category}
+                        </button>
+                      </td>
+                      <td className="small">
+                        {row.programs.length > 0 ? (
+                          <div className="pill-row">
+                            {row.programs.map((prog) => (
+                              <span key={prog} className="pill meta-program">
+                                {prog}
+                              </span>
+                            ))}
+                          </div>
+                        ) : (
+                          <span className="muted">—</span>
+                        )}
+                      </td>
+                      <td>
+                        <strong>{formatAda(row.releasedLovelace)}</strong>{" "}
+                        <span className="muted small">
+                          ({row.releaseCount} tx)
+                        </span>
+                      </td>
+                      <td>
+                        {formatAda(row.activeLockedLovelace)}{" "}
+                        <span className="muted small">
+                          ({row.activeStreamCount})
+                        </span>
+                      </td>
+                      <td>{formatAda(row.activeVestedLovelace)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
       {/* Active Vesting Streams & Live Chain-Time Ticker */}
       <section className="card section-spacer">
         <div className="section-header">
@@ -819,18 +1053,33 @@ export function App() {
             Configure a Preprod provider key in <code>frontend/.env.local</code>{" "}
             to query active vesting streams.
           </div>
-        ) : dashboard && dashboard.streams.length === 0 ? (
+        ) : dashboard && filteredStreams.length === 0 ? (
           <div className="empty-state">
-            <strong>No active streams currently locked</strong> for locker{" "}
-            <span className="mono">
-              {manifest ? shortenHash(manifest.locker.hash, 10, 6) : ""}
-            </span>
-            . Previously settled streams are listed in the Activity Timeline
-            below.
+            {categoryFilter !== "all" ? (
+              <>
+                <strong>No active streams in category “{categoryFilter}”.</strong>{" "}
+                <button
+                  type="button"
+                  className="btn-copy"
+                  onClick={() => setCategoryFilter("all")}
+                >
+                  Clear filter
+                </button>
+              </>
+            ) : (
+              <>
+                <strong>No active streams currently locked</strong> for locker{" "}
+                <span className="mono">
+                  {manifest ? shortenHash(manifest.locker.hash, 10, 6) : ""}
+                </span>
+                . Previously settled streams are listed in the Activity Timeline
+                below.
+              </>
+            )}
           </div>
         ) : dashboard ? (
           <div className="stream-list">
-            {dashboard.streams.map((stream) => (
+            {filteredStreams.map((stream) => (
               <div
                 className={`stream-card ${stream.verified ? "" : "stream-unverified"}`}
                 key={stream.outRef}
@@ -845,13 +1094,14 @@ export function App() {
                     >
                       {shortenHash(stream.txHash, 12, 8)}#{stream.outputIndex}
                     </a>
-                    <div className="small muted">
-                      Beneficiary:{" "}
-                      <span className="mono">
-                        {shortenHash(stream.datum.beneficiary.hash, 12, 8)}
-                      </span>
-                    </div>
+                  <div className="small muted">
+                    Beneficiary:{" "}
+                    <span className="mono">
+                      {shortenHash(stream.datum.beneficiary.hash, 12, 8)}
+                    </span>
                   </div>
+                  {renderAccountingMetaTags(stream.accountingMetadata, false)}
+                </div>
                   <div className="badge-group">
                     <span
                       className={`status-pill ${stream.verified ? "status-verified" : "status-unverified"}`}
@@ -954,13 +1204,15 @@ export function App() {
 
         {loading && !dashboard ? (
           <p className="muted">Loading Preprod transaction history...</p>
-        ) : !dashboard || dashboard.activity.length === 0 ? (
+        ) : !dashboard || filteredActivity.length === 0 ? (
           <div className="empty-state">
-            No chain activity available yet.
+            {categoryFilter !== "all"
+              ? `No chain activity recorded for category “${categoryFilter}”.`
+              : "No chain activity available yet."}
           </div>
         ) : (
           <div className="timeline">
-            {dashboard.activity.map((event) => (
+            {filteredActivity.map((event) => (
               <div
                 className={`timeline-item ${event.verified ? "" : "timeline-unverified"}`}
                 key={event.txHash}
@@ -978,9 +1230,10 @@ export function App() {
                     Block #{event.blockHeight} · {formatChainUtc(event.blockTimeMs)}
                   </div>
                 </div>
-                <div className="timeline-center">
-                  <div>{event.summary}</div>
-                  {event.streamRef && (
+                  <div className="timeline-center">
+                    <div>{event.summary}</div>
+                    {renderAccountingMetaTags(event.accountingMetadata, false)}
+                    {event.streamRef && (
                     <div className="small muted mono">
                       Stream UTxO:{" "}
                       <a
@@ -1015,7 +1268,9 @@ export function App() {
       {/* Deployed Addresses & Reference Scripts */}
       {manifest && (
         <section className="card section-spacer">
-          <h2>Deployed Preprod Addresses &amp; Reference Scripts</h2>
+          <h2>
+            Deployed Addresses &amp; Reference Scripts (deployments/{activeProfile}.json · {network})
+          </h2>
           <div className="deployed-grid">
             <div>
               <h3>Script Addresses</h3>

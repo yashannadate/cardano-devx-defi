@@ -1,6 +1,6 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { extname, resolve, sep } from "node:path";
+import { basename, dirname, extname, resolve, sep } from "node:path";
 
 import { type FrontendServerConfig } from "./config.js";
 
@@ -26,7 +26,40 @@ export interface FrontendServerOptions {
   config: FrontendServerConfig;
   clientDistDir: string;
   deploymentPath: string;
+  deploymentsDir?: string;
   fetchImpl?: FetchLike;
+}
+
+const VALID_DEPLOYMENT_PROFILE_RE = /^[a-zA-Z0-9_-]+$/;
+
+export function listDeploymentProfiles(deploymentsDir: string): string[] {
+  if (!existsSync(deploymentsDir)) {
+    return [];
+  }
+  const names = readdirSync(deploymentsDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
+    .map((entry) => entry.name.slice(0, -".json".length))
+    .filter((name) => VALID_DEPLOYMENT_PROFILE_RE.test(name));
+  return names.sort((a, b) => {
+    if (a === "preprod") return -1;
+    if (b === "preprod") return 1;
+    return a.localeCompare(b);
+  });
+}
+
+export function resolveDeploymentProfileFile(deploymentsDir: string, profileName: string): string {
+  const trimmed = profileName.trim();
+  if (!VALID_DEPLOYMENT_PROFILE_RE.test(trimmed)) {
+    throw new Error(
+      `Invalid deployment profile name "${profileName}". Use only letters, numbers, hyphens, and underscores.`,
+    );
+  }
+  const baseDir = resolve(deploymentsDir);
+  const candidate = resolve(baseDir, `${trimmed}.json`);
+  if (!candidate.startsWith(`${baseDir}${sep}`)) {
+    throw new Error(`Deployment profile "${profileName}" resolves outside deployments directory.`);
+  }
+  return candidate;
 }
 
 function sendJson(
@@ -180,15 +213,43 @@ export function createFrontendServer(opts: FrontendServerOptions): Server {
         return;
       }
 
+      if (url.pathname === "/api/deployments" && method === "GET") {
+        const deploymentsDir = opts.deploymentsDir ?? dirname(opts.deploymentPath);
+        const profiles = listDeploymentProfiles(deploymentsDir);
+        const defaultName = existsSync(opts.deploymentPath)
+          ? basename(opts.deploymentPath, ".json")
+          : (profiles.includes("preprod") ? "preprod" : (profiles[0] ?? "preprod"));
+        sendJson(res, 200, {
+          profiles,
+          defaultProfile: VALID_DEPLOYMENT_PROFILE_RE.test(defaultName) ? defaultName : "preprod",
+        });
+        return;
+      }
+
       if (url.pathname === "/api/deployment" && method === "GET") {
-        if (!existsSync(opts.deploymentPath)) {
+        const deploymentsDir = opts.deploymentsDir ?? dirname(opts.deploymentPath);
+        const requestedProfile = url.searchParams.get("profile");
+        let targetPath = opts.deploymentPath;
+        let displayPath = "deployments/preprod.json";
+        if (requestedProfile !== null) {
+          try {
+            targetPath = resolveDeploymentProfileFile(deploymentsDir, requestedProfile);
+            displayPath = `deployments/${requestedProfile.trim()}.json`;
+          } catch (err) {
+            sendJson(res, 400, {
+              error: err instanceof Error ? err.message : String(err),
+            });
+            return;
+          }
+        }
+        if (!existsSync(targetPath)) {
           sendJson(res, 404, {
             error: "Deployment manifest not found",
-            path: "deployments/preprod.json",
+            path: displayPath,
           });
           return;
         }
-        const manifest = JSON.parse(readFileSync(opts.deploymentPath, "utf8"));
+        const manifest = JSON.parse(readFileSync(targetPath, "utf8"));
         sendJson(res, 200, manifest);
         return;
       }

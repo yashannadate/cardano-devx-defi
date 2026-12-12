@@ -157,6 +157,30 @@ export type StreamStatus =
   | "Fully Vested"
   | "Recoverable";
 
+export const OUROGRANTS_ACCOUNTING_METADATA_LABEL = "67400";
+
+export interface AccountingMetadata {
+  program?: string;
+  category?: string;
+  memo?: string;
+  evidenceHash?: string;
+}
+
+export interface BlockfrostTxMetadataEntry {
+  label: string;
+  json_metadata: unknown;
+}
+
+export interface CategorySpendSummary {
+  category: string;
+  programs: string[];
+  releasedLovelace: bigint;
+  releaseCount: number;
+  activeLockedLovelace: bigint;
+  activeVestedLovelace: bigint;
+  activeStreamCount: number;
+}
+
 export interface StreamViewModel {
   txHash: string;
   outputIndex: number;
@@ -170,6 +194,7 @@ export interface StreamViewModel {
   vestedPercent: number;
   status: StreamStatus;
   verified: boolean;
+  accountingMetadata?: AccountingMetadata | null;
 }
 
 export interface VerifiedStreamTotals {
@@ -208,9 +233,11 @@ export interface ActivityEvent {
     | "Treasury Event";
   summary: string;
   lovelaceDelta?: string;
+  releasedLovelace?: bigint;
   streamRef?: string;
   validContract?: boolean;
   verified: boolean;
+  accountingMetadata?: AccountingMetadata | null;
 }
 
 export interface ReadOnlyDashboardState {
@@ -232,6 +259,7 @@ export interface ReadOnlyDashboardState {
   periodUsage: PeriodUsageView;
   streams: StreamViewModel[];
   streamTotals: VerifiedStreamTotals;
+  categoryBreakdown: CategorySpendSummary[];
   ignoredVestingUtxoCount: number;
   activity: ActivityEvent[];
 }
@@ -494,11 +522,143 @@ export function computeVerifiedStreamTotals(
   };
 }
 
+function decodeOptionalMetadataText(value: unknown): string | undefined {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed ? trimmed : undefined;
+  }
+  if (Array.isArray(value) && value.every((part) => typeof part === "string")) {
+    const joined = value.join("").trim();
+    return joined ? joined : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Parses public accounting metadata from Blockfrost `/txs/{hash}/metadata` entries.
+ * Metadata is strictly off-chain accounting visibility and is never enforced on-chain.
+ */
+export function extractAccountingMetadata(
+  entries: BlockfrostTxMetadataEntry[] | null | undefined,
+): AccountingMetadata | null {
+  if (!Array.isArray(entries)) {
+    return null;
+  }
+  const match = entries.find(
+    (entry) => String(entry?.label ?? "") === OUROGRANTS_ACCOUNTING_METADATA_LABEL,
+  );
+  if (
+    !match ||
+    typeof match.json_metadata !== "object" ||
+    match.json_metadata === null ||
+    Array.isArray(match.json_metadata)
+  ) {
+    return null;
+  }
+
+  const record = match.json_metadata as Record<string, unknown>;
+  const program = decodeOptionalMetadataText(record.program);
+  const category = decodeOptionalMetadataText(record.category);
+  const memo = decodeOptionalMetadataText(record.memo);
+  const evidenceHash = decodeOptionalMetadataText(
+    record.evidenceHash ?? record.evidence_hash,
+  );
+
+  if (!program && !category && !memo && !evidenceHash) {
+    return null;
+  }
+
+  return {
+    ...(program ? { program } : {}),
+    ...(category ? { category } : {}),
+    ...(memo ? { memo } : {}),
+    ...(evidenceHash ? { evidenceHash } : {}),
+  };
+}
+
+export function computeCategorySpendSummary(
+  streams: StreamViewModel[],
+  activity: ActivityEvent[],
+): CategorySpendSummary[] {
+  const buckets = new Map<
+    string,
+    {
+      programs: Set<string>;
+      releasedLovelace: bigint;
+      releaseCount: number;
+      activeLockedLovelace: bigint;
+      activeVestedLovelace: bigint;
+      activeStreamCount: number;
+    }
+  >();
+
+  const ensureBucket = (rawCategory?: string) => {
+    const key = rawCategory?.trim() || "Uncategorized";
+    let bucket = buckets.get(key);
+    if (!bucket) {
+      bucket = {
+        programs: new Set<string>(),
+        releasedLovelace: 0n,
+        releaseCount: 0,
+        activeLockedLovelace: 0n,
+        activeVestedLovelace: 0n,
+        activeStreamCount: 0,
+      };
+      buckets.set(key, bucket);
+    }
+    return bucket;
+  };
+
+  for (const event of activity) {
+    if (!event.verified || event.kind !== "Release Stream") continue;
+    const bucket = ensureBucket(event.accountingMetadata?.category);
+    if (event.accountingMetadata?.program) {
+      bucket.programs.add(event.accountingMetadata.program);
+    }
+    bucket.releaseCount += 1;
+    bucket.releasedLovelace += event.releasedLovelace ?? 0n;
+  }
+
+  for (const stream of streams) {
+    if (!stream.verified) continue;
+    const bucket = ensureBucket(stream.accountingMetadata?.category);
+    if (stream.accountingMetadata?.program) {
+      bucket.programs.add(stream.accountingMetadata.program);
+    }
+    bucket.activeStreamCount += 1;
+    bucket.activeLockedLovelace += stream.heldLovelace;
+    bucket.activeVestedLovelace += stream.vestedLovelace;
+  }
+
+  return Array.from(buckets.entries())
+    .map(([category, data]) => ({
+      category,
+      programs: Array.from(data.programs).sort((a, b) => a.localeCompare(b)),
+      releasedLovelace: data.releasedLovelace,
+      releaseCount: data.releaseCount,
+      activeLockedLovelace: data.activeLockedLovelace,
+      activeVestedLovelace: data.activeVestedLovelace,
+      activeStreamCount: data.activeStreamCount,
+    }))
+    .sort((a, b) => {
+      if (b.releasedLovelace !== a.releasedLovelace) {
+        return b.releasedLovelace > a.releasedLovelace ? 1 : -1;
+      }
+      if (b.activeLockedLovelace !== a.activeLockedLovelace) {
+        return b.activeLockedLovelace > a.activeLockedLovelace ? 1 : -1;
+      }
+      if (a.category === "Uncategorized" && b.category !== "Uncategorized") return 1;
+      if (b.category === "Uncategorized" && a.category !== "Uncategorized") return -1;
+      return a.category.localeCompare(b.category);
+    });
+}
+
 export function filterStreamsByLocker(
   vestingUtxos: BlockfrostAddressUtxo[],
   locker: Credential,
   chainTimeMs: number,
   verifiedCreationTxHashes?: Set<string>,
+  metadataByTxHash?: Map<string, AccountingMetadata | null>,
 ): { streams: StreamViewModel[]; ignoredCount: number } {
   const targetHash = locker.hash.toLowerCase();
   const streams: StreamViewModel[] = [];
@@ -519,7 +679,11 @@ export function filterStreamsByLocker(
         continue;
       }
       const verified = Boolean(verifiedCreationTxHashes?.has(utxo.tx_hash));
-      streams.push(computeStreamMetrics(utxo, datum, chainTimeMs, verified));
+      const metrics = computeStreamMetrics(utxo, datum, chainTimeMs, verified);
+      const accountingMetadata = metadataByTxHash?.get(utxo.tx_hash) ?? null;
+      streams.push(
+        accountingMetadata ? { ...metrics, accountingMetadata } : metrics,
+      );
     } catch {
       ignoredCount += 1;
     }
@@ -633,19 +797,47 @@ async function fetchJson<T>(url: string, allow404 = false): Promise<T | null> {
 
 const txInfoCache = new Map<string, BlockfrostTxInfo>();
 const txUtxosCache = new Map<string, BlockfrostTxUtxosResponse>();
+const txMetadataCache = new Map<string, AccountingMetadata | null>();
+
+async function getTxMetadataCached(
+  txHash: string,
+): Promise<AccountingMetadata | null> {
+  if (txMetadataCache.has(txHash)) {
+    return txMetadataCache.get(txHash) ?? null;
+  }
+  try {
+    const entries = await fetchJson<BlockfrostTxMetadataEntry[]>(
+      `/api/blockfrost/txs/${txHash}/metadata`,
+      true,
+    );
+    const parsed = extractAccountingMetadata(entries);
+    txMetadataCache.set(txHash, parsed);
+    return parsed;
+  } catch {
+    return null;
+  }
+}
 
 async function getTxCached(
   txHash: string,
-): Promise<{ info: BlockfrostTxInfo; utxos: BlockfrostTxUtxosResponse }> {
+): Promise<{
+  info: BlockfrostTxInfo;
+  utxos: BlockfrostTxUtxosResponse;
+  accountingMetadata: AccountingMetadata | null;
+}> {
   let info = txInfoCache.get(txHash);
   let utxos = txUtxosCache.get(txHash);
-  if (!info || !utxos) {
-    const [fetchedInfo, fetchedUtxos] = await Promise.all([
+  const needMetadata = !txMetadataCache.has(txHash);
+  if (!info || !utxos || needMetadata) {
+    const [fetchedInfo, fetchedUtxos, fetchedMetadata] = await Promise.all([
       info ?? fetchJson<BlockfrostTxInfo>(`/api/blockfrost/txs/${txHash}`),
       utxos ??
         fetchJson<BlockfrostTxUtxosResponse>(
           `/api/blockfrost/txs/${txHash}/utxos`,
         ),
+      needMetadata
+        ? getTxMetadataCached(txHash)
+        : Promise.resolve(txMetadataCache.get(txHash) ?? null),
     ]);
     if (!fetchedInfo || !fetchedUtxos) {
       throw new Error(`Missing tx data for ${txHash}`);
@@ -654,8 +846,13 @@ async function getTxCached(
     utxos = fetchedUtxos;
     txInfoCache.set(txHash, info);
     txUtxosCache.set(txHash, utxos);
+    return { info, utxos, accountingMetadata: fetchedMetadata };
   }
-  return { info, utxos };
+  return {
+    info,
+    utxos,
+    accountingMetadata: txMetadataCache.get(txHash) ?? null,
+  };
 }
 
 export function classifyProtocolTransaction(
@@ -664,6 +861,7 @@ export function classifyProtocolTransaction(
   utxos: BlockfrostTxUtxosResponse,
   manifest: DeploymentManifest,
   verifiedStreamOriginTxHashes?: Set<string>,
+  metadataByTxHash?: Map<string, AccountingMetadata | null>,
 ): ActivityEvent | null {
   const walletAddr = manifest.scriptAddresses.wallet;
   const settingsAddr = manifest.scriptAddresses.settings;
@@ -765,16 +963,22 @@ export function classifyProtocolTransaction(
         0n,
       );
       const first = matchingVestingOuts[0]!;
+      const accountingMetadata = metadataByTxHash?.get(txHash) ?? null;
       return {
         txHash,
         blockHeight: info.block_height,
         blockTimeMs,
         kind: "Release Stream",
-        summary: `Released ${formatAda(releasedAda)} into linear vesting stream`,
+        summary:
+          matchingVestingOuts.length > 1
+            ? `Released ${formatAda(releasedAda)} across ${matchingVestingOuts.length} linear vesting streams`
+            : `Released ${formatAda(releasedAda)} into linear vesting stream`,
         lovelaceDelta: `-${formatAda(-diff)}`,
+        releasedLovelace: releasedAda,
         streamRef: `${txHash}#${first.output_index}`,
         validContract: info.valid_contract,
         verified: true,
+        ...(accountingMetadata ? { accountingMetadata } : {}),
       };
     }
     if (diff > 0n) {
@@ -814,6 +1018,10 @@ export function classifyProtocolTransaction(
     const parentVerified = spentIn.tx_hash
       ? Boolean(verifiedStreamOriginTxHashes?.has(spentIn.tx_hash))
       : false;
+    const accountingMetadata =
+      (spentIn.tx_hash ? metadataByTxHash?.get(spentIn.tx_hash) : null) ??
+      metadataByTxHash?.get(txHash) ??
+      null;
 
     return {
       txHash,
@@ -829,12 +1037,14 @@ export function classifyProtocolTransaction(
       streamRef: `${spentIn.tx_hash ?? txHash}#${spentIn.output_index}`,
       validContract: info.valid_contract,
       verified: parentVerified,
+      ...(accountingMetadata ? { accountingMetadata } : {}),
     };
   }
 
   // Unverified stream output with matching locker created without spending WALLET NFT
   if (matchingVestingOuts.length > 0) {
     const first = matchingVestingOuts[0]!;
+    const accountingMetadata = metadataByTxHash?.get(txHash) ?? null;
     return {
       txHash,
       blockHeight: info.block_height,
@@ -845,6 +1055,7 @@ export function classifyProtocolTransaction(
       streamRef: `${txHash}#${first.output_index}`,
       validContract: info.valid_contract,
       verified: false,
+      ...(accountingMetadata ? { accountingMetadata } : {}),
     };
   }
 
@@ -1020,12 +1231,15 @@ export async function fetchReadOnlyDashboardState(
       hash: string;
       info: BlockfrostTxInfo;
       utxos: BlockfrostTxUtxosResponse;
+      accountingMetadata: AccountingMetadata | null;
     } => r !== null,
   );
 
   const verifiedOriginTxHashes = new Set<string>();
+  const metadataByTxHash = new Map<string, AccountingMetadata | null>();
   const parentHashesToVerify = new Set<string>();
   for (const r of resolvedTxs) {
+    metadataByTxHash.set(r.hash, r.accountingMetadata);
     if (didTxSpendTreasuryNft(r.utxos, manifest)) {
       verifiedOriginTxHashes.add(r.hash);
     }
@@ -1041,6 +1255,7 @@ export async function fetchReadOnlyDashboardState(
       Array.from(parentHashesToVerify).map(async (pHash) => {
         try {
           const parent = await getTxCached(pHash);
+          metadataByTxHash.set(pHash, parent.accountingMetadata);
           if (didTxSpendTreasuryNft(parent.utxos, manifest)) {
             verifiedOriginTxHashes.add(pHash);
           }
@@ -1056,6 +1271,7 @@ export async function fetchReadOnlyDashboardState(
     manifest.locker,
     chainTimeMs,
     verifiedOriginTxHashes,
+    metadataByTxHash,
   );
   const streamTotals = computeVerifiedStreamTotals(streams);
 
@@ -1067,10 +1283,12 @@ export async function fetchReadOnlyDashboardState(
         r.utxos,
         manifest,
         verifiedOriginTxHashes,
+        metadataByTxHash,
       ),
     )
     .filter((e): e is ActivityEvent => e !== null)
     .sort((a, b) => b.blockHeight - a.blockHeight || b.blockTimeMs - a.blockTimeMs);
+  const categoryBreakdown = computeCategorySpendSummary(streams, activity);
 
   const otherAssets = activeWalletUtxo
     ? activeWalletUtxo.amount.filter(
@@ -1105,6 +1323,7 @@ export async function fetchReadOnlyDashboardState(
     periodUsage,
     streams,
     streamTotals,
+    categoryBreakdown,
     ignoredVestingUtxoCount: ignoredCount,
     activity,
   };
@@ -1151,10 +1370,16 @@ export async function resolveStreamByRef(
   }
 
   let txUtxos: BlockfrostTxUtxosResponse | null = null;
+  let accountingMetadata: AccountingMetadata | null = null;
   try {
-    txUtxos = await fetchJson<BlockfrostTxUtxosResponse>(
-      `/api/blockfrost/txs/${ref.txHash}/utxos`,
-    );
+    const [fetchedUtxos, fetchedMetadata] = await Promise.all([
+      fetchJson<BlockfrostTxUtxosResponse>(
+        `/api/blockfrost/txs/${ref.txHash}/utxos`,
+      ),
+      getTxMetadataCached(ref.txHash),
+    ]);
+    txUtxos = fetchedUtxos;
+    accountingMetadata = fetchedMetadata;
   } catch (err) {
     return {
       kind: "not-found",
@@ -1206,7 +1431,7 @@ export async function resolveStreamByRef(
 
   const chainTimeMs = dashboard?.chainTip.timeMs ?? Date.now();
   const verified = didTxSpendTreasuryNft(txUtxos, manifest);
-  const stream = computeStreamMetrics(
+  const metrics = computeStreamMetrics(
     {
       tx_hash: ref.txHash,
       output_index: ref.outputIndex,
@@ -1216,6 +1441,9 @@ export async function resolveStreamByRef(
     chainTimeMs,
     verified,
   );
+  const stream = accountingMetadata
+    ? { ...metrics, accountingMetadata }
+    : metrics;
 
   // Check whether this exact out-ref is currently unspent at linear_vesting.
   const allVestingUtxos = await fetchAllAddressUtxos(
