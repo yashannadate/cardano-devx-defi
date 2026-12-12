@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   classifyProtocolTransaction,
   computeCategorySpendSummary,
+  computeOperationsSummary,
   computePeriodUsage,
   computeVestedQuantity,
   computeVerifiedStreamTotals,
@@ -16,6 +17,7 @@ import {
   OUROGRANTS_ACCOUNTING_METADATA_LABEL,
   parseStreamHash,
   streamHashHref,
+  type StreamViewModel,
 } from "./ourogrants-data.js";
 
 // Verbatim public inline datum hex payloads captured from Preprod txs:
@@ -612,5 +614,190 @@ describe("OuroGrants Preprod CBOR decoders and chain-time state math", () => {
         activeStreamCount: 0,
       },
     ]);
+  });
+
+  it("computes OperationsSummary rollups, period headroom clamp, UTC unlock grouping, and excludes unverified streams", () => {
+    const chainTimeMs = Date.UTC(2026, 11, 15, 12, 0, 0); // 2026-12-15T12:00:00Z
+    const dec16End = Date.UTC(2026, 11, 16, 10, 0, 0);
+    const dec16LateEnd = Date.UTC(2026, 11, 16, 22, 0, 0);
+    const dec18End = Date.UTC(2026, 11, 18, 9, 0, 0);
+
+    const makeStream = (opts: {
+      txSuffix: string;
+      status: StreamViewModel["status"];
+      verified: boolean;
+      heldLovelace: bigint;
+      claimableNowLovelace: bigint;
+      endTime: number;
+      startTime?: number;
+      recoveryTime?: number;
+      category?: string;
+      program?: string;
+    }): StreamViewModel => {
+      const vestedLovelace = opts.claimableNowLovelace;
+      return {
+        txHash: opts.txSuffix.repeat(64),
+        outputIndex: 0,
+        outRef: `${opts.txSuffix.repeat(64)}#0`,
+        datum: {
+          beneficiary: { kind: "key", hash: "11".repeat(28) },
+          locker: MANIFEST.locker,
+          vesting: [{ policyId: "", assetName: "", total: opts.heldLovelace }],
+          startTime: opts.startTime ?? chainTimeMs - 3_600_000,
+          endTime: opts.endTime,
+          recoveryTime: opts.recoveryTime ?? opts.endTime + 3_600_000,
+        },
+        totalAdaLovelace: opts.heldLovelace,
+        heldLovelace: opts.heldLovelace,
+        vestedLovelace,
+        requiredRemainderLovelace: opts.heldLovelace - vestedLovelace,
+        claimableNowLovelace: opts.claimableNowLovelace,
+        vestedPercent:
+          opts.heldLovelace > 0n
+            ? Number((vestedLovelace * 100n) / opts.heldLovelace)
+            : 0,
+        status: opts.status,
+        verified: opts.verified,
+        accountingMetadata: opts.category
+          ? { category: opts.category, program: opts.program }
+          : null,
+      };
+    };
+
+    const streams: StreamViewModel[] = [
+      // Scheduled verified stream finishing 2026-12-18 (0 claimable, 8 ADA upcoming)
+      makeStream({
+        txSuffix: "1",
+        status: "Scheduled",
+        verified: true,
+        heldLovelace: 8_000_000n,
+        claimableNowLovelace: 0n,
+        startTime: chainTimeMs + 3_600_000,
+        endTime: dec18End,
+        category: "Tooling",
+        program: "SDK 2026",
+      }),
+      // Two Vesting-in-progress verified streams both finishing 2026-12-16 UTC
+      makeStream({
+        txSuffix: "2",
+        status: "Vesting",
+        verified: true,
+        heldLovelace: 10_000_000n,
+        claimableNowLovelace: 4_000_000n, // 6 ADA unvested remaining on 2026-12-16
+        endTime: dec16End,
+        category: "Tooling",
+        program: "SDK 2026",
+      }),
+      makeStream({
+        txSuffix: "3",
+        status: "Vesting",
+        verified: true,
+        heldLovelace: 6_000_000n,
+        claimableNowLovelace: 1_500_000n, // 4.5 ADA unvested remaining on 2026-12-16
+        endTime: dec16LateEnd,
+        category: "Infrastructure",
+        program: "Ops",
+      }),
+      // Fully vested verified stream (already mature, 5 ADA claimable now, 0 upcoming)
+      makeStream({
+        txSuffix: "4",
+        status: "Fully Vested",
+        verified: true,
+        heldLovelace: 5_000_000n,
+        claimableNowLovelace: 5_000_000n,
+        endTime: chainTimeMs - 1_000,
+        recoveryTime: chainTimeMs + 100_000,
+      }),
+      // Past-recovery verified stream (2 ADA claimable/recoverable, 0 upcoming)
+      makeStream({
+        txSuffix: "5",
+        status: "Recoverable",
+        verified: true,
+        heldLovelace: 2_000_000n,
+        claimableNowLovelace: 2_000_000n,
+        endTime: chainTimeMs - 10_000,
+        recoveryTime: chainTimeMs - 1_000,
+      }),
+      // Spoofed unverified stream finishing 2026-12-16: MUST be excluded from all metrics and unlock schedule
+      makeStream({
+        txSuffix: "f",
+        status: "Vesting",
+        verified: false,
+        heldLovelace: 99_000_000n,
+        claimableNowLovelace: 50_000_000n,
+        endTime: dec16End,
+        category: "Tooling",
+        program: "Spoof",
+      }),
+    ];
+
+    const categoryBreakdown = computeCategorySpendSummary(streams, []);
+    const activePeriodEndMs = (Math.floor(chainTimeMs / 3_600_000) + 1) * 3_600_000;
+    const periodUsage = computePeriodUsage(
+      {
+        spenderHashes: [MANIFEST.scriptHashes.periodLimit, MANIFEST.scriptHashes.streamGuard],
+        periodState: { periodEndMs: activePeriodEndMs, accSpendLovelace: 7_500_000n },
+        streamGuardState: 0n,
+        depositorHashes: [],
+      },
+      3_600_000,
+      25_000_000n,
+      chainTimeMs,
+    );
+
+    const ops = computeOperationsSummary({
+      treasuryBalanceLovelace: 42_000_000n,
+      periodUsage,
+      streams,
+      categoryBreakdown,
+      chainTimeMs,
+    });
+
+    expect(ops.treasuryBalanceLovelace).toBe(42_000_000n);
+    expect(ops.openVerifiedStreamsLockedLovelace).toBe(31_000_000n);
+    expect(ops.totalWithdrawableNowLovelace).toBe(12_500_000n);
+    expect(ops.periodHeadroomLovelace).toBe(17_500_000n);
+    expect(ops.scheduledCount).toBe(1);
+    expect(ops.vestingInProgressCount).toBe(2);
+    expect(ops.fullyVestedCount).toBe(1);
+    expect(ops.pastRecoveryCount).toBe(1);
+    expect(ops.unverifiedExcludedCount).toBe(1);
+    expect(ops.upcomingUnlocksByDate).toEqual([
+      {
+        dateUtc: "2026-12-16",
+        streamCount: 2,
+        totalAmountLovelace: 10_500_000n,
+      },
+      {
+        dateUtc: "2026-12-18",
+        streamCount: 1,
+        totalAmountLovelace: 8_000_000n,
+      },
+    ]);
+    expect(ops.categorySpend).toEqual(categoryBreakdown);
+    expect(ops.categorySpend.some((c) => c.programs.includes("Spoof"))).toBe(
+      false,
+    );
+
+    // Clamp period headroom at 0n when accSpend exceeds maxSpend
+    const exceededPeriod = computePeriodUsage(
+      {
+        spenderHashes: [MANIFEST.scriptHashes.periodLimit, MANIFEST.scriptHashes.streamGuard],
+        periodState: { periodEndMs: activePeriodEndMs, accSpendLovelace: 30_000_000n },
+        streamGuardState: 0n,
+        depositorHashes: [],
+      },
+      3_600_000,
+      25_000_000n,
+      chainTimeMs,
+    );
+    const clampedOps = computeOperationsSummary({
+      treasuryBalanceLovelace: 10_000_000n,
+      periodUsage: exceededPeriod,
+      streams: [],
+      categoryBreakdown: [],
+      chainTimeMs,
+    });
+    expect(clampedOps.periodHeadroomLovelace).toBe(0n);
   });
 });

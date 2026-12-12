@@ -21,6 +21,7 @@ import {
   type ResolvedStreamResult,
   resolveStreamByRef,
   shortenHash,
+  type StreamStatus,
   streamHashHref,
 } from "./lib/ourogrants-data.js";
 
@@ -54,6 +55,7 @@ export function App() {
   );
   const [defaultProfile, setDefaultProfile] = useState<string>("preprod");
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
+  const [statusFilter, setStatusFilter] = useState<StreamStatus | "all">("all");
   const [manifest, setManifest] = useState<DeploymentManifest | null>(null);
   const [dashboard, setDashboard] = useState<ReadOnlyDashboardState | null>(null);
   const [loading, setLoading] = useState(true);
@@ -314,6 +316,7 @@ export function App() {
     setDashboard(null);
     setSelectedResolution(null);
     setCategoryFilter("all");
+    setStatusFilter("all");
     setError(null);
     setExplicitProfile(cleaned);
     if (typeof window !== "undefined") {
@@ -347,14 +350,29 @@ export function App() {
     new Set([...availableProfiles, activeProfile].filter(Boolean)),
   );
   const filteredStreams = dashboard
-    ? categoryFilter === "all"
-      ? dashboard.streams
-      : dashboard.streams.filter(
-          (s) =>
-            (s.accountingMetadata?.category ?? "Uncategorized") ===
-            categoryFilter,
-        )
+    ? dashboard.streams.filter((s) => {
+        const catOk =
+          categoryFilter === "all" ||
+          (s.accountingMetadata?.category ?? "Uncategorized") ===
+            categoryFilter;
+        const statusOk =
+          statusFilter === "all" || s.status === statusFilter;
+        return catOk && statusOk;
+      })
     : [];
+
+  function scrollToElement(id: string) {
+    if (typeof document !== "undefined") {
+      document
+        .getElementById(id)
+        ?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }
+
+  function handleSelectStatusFromRollup(status: StreamStatus) {
+    setStatusFilter((prev) => (prev === status ? "all" : status));
+    scrollToElement("active-streams-section");
+  }
   const filteredActivity = dashboard
     ? categoryFilter === "all"
       ? dashboard.activity
@@ -897,8 +915,203 @@ export function App() {
         </article>
       </section>
 
-      {/* Programs & Categories (Public Accounting Visibility) */}
+      {/* Operations Rollup (Read-only) */}
       <section className="card section-spacer">
+        <div className="section-header">
+          <div>
+            <h2>Operations Rollup</h2>
+            <p className="muted small">
+              Read-only summary derived strictly from verified Preprod treasury
+              chain data and active window headroom (excluding unverified UTxOs).
+            </p>
+          </div>
+          <div className="pill-row">
+            {statusFilter !== "all" && (
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => setStatusFilter("all")}
+              >
+                Status: {statusFilter} ×
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => scrollToElement("active-streams-section")}
+            >
+              Jump to Streams ↓
+            </button>
+          </div>
+        </div>
+
+        {loading && !dashboard ? (
+          <p className="muted">Computing operations rollup from chain state...</p>
+        ) : !health?.configured ? (
+          <div className="empty-state">
+            Configure a Preprod provider key in <code>frontend/.env.local</code>{" "}
+            to compute read-only treasury operations rollups.
+          </div>
+        ) : error && !dashboard ? (
+          <div className="empty-state">
+            Operations rollup unavailable until chain queries succeed.
+          </div>
+        ) : dashboard ? (
+          <>
+            <div className="rollup-metrics-grid">
+              <div className="rollup-metric-tile">
+                <span className="muted small">Treasury ADA Balance</span>
+                <div className="rollup-metric-value">
+                  {formatAda(dashboard.operationsSummary.treasuryBalanceLovelace)}
+                </div>
+              </div>
+              <div className="rollup-metric-tile">
+                <span className="muted small">Open Verified Streams Locked</span>
+                <div className="rollup-metric-value">
+                  {formatAda(
+                    dashboard.operationsSummary.openVerifiedStreamsLockedLovelace,
+                  )}
+                </div>
+              </div>
+              <div className="rollup-metric-tile">
+                <span className="muted small">Claimable Right Now (Verified)</span>
+                <div className="rollup-metric-value">
+                  {formatAda(
+                    dashboard.operationsSummary.totalWithdrawableNowLovelace,
+                  )}
+                </div>
+              </div>
+              <div className="rollup-metric-tile">
+                <span className="muted small">Current-Period Headroom</span>
+                <div className="rollup-metric-value">
+                  {formatAda(dashboard.operationsSummary.periodHeadroomLovelace)}
+                </div>
+              </div>
+            </div>
+
+            <div className="rollup-subgrid">
+              <div className="rollup-panel">
+                <div className="section-header">
+                  <h3>Open Verified Stream Statuses</h3>
+                  {dashboard.operationsSummary.unverifiedExcludedCount > 0 && (
+                    <span className="pill pill-unverified">
+                      {dashboard.operationsSummary.unverifiedExcludedCount}{" "}
+                      unverified excluded
+                    </span>
+                  )}
+                </div>
+                <div className="status-count-grid">
+                  {(
+                    [
+                      [
+                        "Vesting",
+                        "Vesting in progress",
+                        dashboard.operationsSummary.vestingInProgressCount,
+                      ],
+                      [
+                        "Fully Vested",
+                        "Fully vested",
+                        dashboard.operationsSummary.fullyVestedCount,
+                      ],
+                      [
+                        "Recoverable",
+                        "Past recovery",
+                        dashboard.operationsSummary.pastRecoveryCount,
+                      ],
+                      [
+                        "Scheduled",
+                        "Scheduled",
+                        dashboard.operationsSummary.scheduledCount,
+                      ],
+                    ] as const
+                  ).map(([statusKey, label, count]) => (
+                    <button
+                      key={statusKey}
+                      type="button"
+                      className={`status-count-btn ${statusFilter === statusKey ? "active" : ""}`}
+                      onClick={() => handleSelectStatusFromRollup(statusKey)}
+                    >
+                      <span className="small muted">{label}</span>
+                      <span className="status-count-num">{count}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="rollup-panel">
+                <div className="section-header">
+                  <h3>Upcoming Unlocks (UTC Date)</h3>
+                  <span className="small muted">Remaining unvested milestones</span>
+                </div>
+                {dashboard.operationsSummary.upcomingUnlocksByDate.length === 0 ? (
+                  <div className="empty-state">
+                    No remaining unvested UTC unlock milestones across open
+                    verified streams.
+                  </div>
+                ) : (
+                  <div className="category-table-wrap">
+                    <table className="category-table">
+                      <thead>
+                        <tr>
+                          <th>UTC Date</th>
+                          <th>Streams</th>
+                          <th>Unlocking ADA</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {dashboard.operationsSummary.upcomingUnlocksByDate.map(
+                          (day) => (
+                            <tr key={day.dateUtc}>
+                              <td className="mono">{day.dateUtc}</td>
+                              <td>{day.streamCount}</td>
+                              <td>
+                                <strong>{formatAda(day.totalAmountLovelace)}</strong>
+                              </td>
+                            </tr>
+                          ),
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {dashboard.operationsSummary.categorySpend.length > 0 && (
+              <div className="rollup-category-strip">
+                <span className="small muted">Verified category rollup:</span>
+                {dashboard.operationsSummary.categorySpend.map((cat) => (
+                  <button
+                    key={cat.category}
+                    type="button"
+                    className={`category-filter-btn ${categoryFilter === cat.category ? "active" : ""}`}
+                    onClick={() => {
+                      setCategoryFilter((prev) =>
+                        prev === cat.category ? "all" : cat.category,
+                      );
+                      scrollToElement("active-streams-section");
+                    }}
+                  >
+                    {cat.category} ({formatAda(cat.releasedLovelace)})
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  className="btn-copy"
+                  onClick={() => scrollToElement("programs-categories-section")}
+                >
+                  Full Category Table ↓
+                </button>
+              </div>
+            )}
+          </>
+        ) : (
+          <div className="empty-state">No treasury rollup state loaded yet.</div>
+        )}
+      </section>
+
+      {/* Programs & Categories (Public Accounting Visibility) */}
+      <section id="programs-categories-section" className="card section-spacer">
         <div className="section-header">
           <div>
             <h2>Programs &amp; Categories (Public Accounting Visibility)</h2>
@@ -1011,7 +1224,7 @@ export function App() {
       </section>
 
       {/* Active Vesting Streams & Live Chain-Time Ticker */}
-      <section className="card section-spacer">
+      <section id="active-streams-section" className="card section-spacer">
         <div className="section-header">
           <div>
             <h2>Active Vesting Streams (Live Chain-Time Ticker)</h2>
@@ -1032,6 +1245,18 @@ export function App() {
           </div>
           {dashboard && (
             <div className="pill-row">
+              {(categoryFilter !== "all" || statusFilter !== "all") && (
+                <button
+                  type="button"
+                  className="btn-copy"
+                  onClick={() => {
+                    setCategoryFilter("all");
+                    setStatusFilter("all");
+                  }}
+                >
+                  Clear filters ×
+                </button>
+              )}
               <span className="pill">
                 {dashboard.streamTotals.verifiedCount} verified ·{" "}
                 {formatAda(dashboard.streamTotals.verifiedLockedLovelace)} locked ·{" "}
@@ -1055,15 +1280,22 @@ export function App() {
           </div>
         ) : dashboard && filteredStreams.length === 0 ? (
           <div className="empty-state">
-            {categoryFilter !== "all" ? (
+            {categoryFilter !== "all" || statusFilter !== "all" ? (
               <>
-                <strong>No active streams in category “{categoryFilter}”.</strong>{" "}
+                <strong>
+                  No active streams matching filter
+                  {categoryFilter !== "all" ? ` category "${categoryFilter}"` : ""}
+                  {statusFilter !== "all" ? ` status "${statusFilter}"` : ""}.
+                </strong>{" "}
                 <button
                   type="button"
                   className="btn-copy"
-                  onClick={() => setCategoryFilter("all")}
+                  onClick={() => {
+                    setCategoryFilter("all");
+                    setStatusFilter("all");
+                  }}
                 >
-                  Clear filter
+                  Clear filters
                 </button>
               </>
             ) : (

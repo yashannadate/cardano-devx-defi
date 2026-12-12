@@ -626,3 +626,84 @@ h3 {
   border-color: #3b82f6;
   color: #ffffff;
 }
+
+.rollup-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+}
+
+.rollup-metric-tile {
+  padding: 0.85rem 0.95rem;
+  border: 1px solid #202d45;
+  border-radius: 10px;
+  background: #0e1523;
+}
+
+.rollup-metric-value {
+  margin-top: 0.25rem;
+  font-size: 1.25rem;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.rollup-subgrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 1rem;
+  align-items: start;
+}
+
+.rollup-panel {
+  padding: 0.9rem 1rem;
+  border: 1px solid #202d45;
+  border-radius: 10px;
+  background: #0e1523;
+}
+
+.rollup-panel h3 {
+  margin: 0 0 0.65rem;
+  font-size: 0.9rem;
+  color: #c7dbff;
+}
+
+.status-count-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 0.55rem;
+}
+
+.status-count-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.2rem;
+  padding: 0.55rem 0.7rem;
+  border-radius: 8px;
+  border: 1px solid #253552;
+  background: #121b2e;
+  color: #dbe6f7;
+  cursor: pointer;
+  text-align: left;
+}
+
+.status-count-btn:hover,
+.status-count-btn.active {
+  border-color: #3b82f6;
+  background: #172747;
+}
+
+.status-count-num {
+  font-size: 1.15rem;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+.rollup-category-strip {
+  margin-top: 0.9rem;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}

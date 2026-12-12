@@ -181,6 +181,26 @@ export interface CategorySpendSummary {
   activeStreamCount: number;
 }
 
+export interface UpcomingUnlockDaySummary {
+  dateUtc: string;
+  streamCount: number;
+  totalAmountLovelace: bigint;
+}
+
+export interface OperationsSummary {
+  treasuryBalanceLovelace: bigint;
+  openVerifiedStreamsLockedLovelace: bigint;
+  totalWithdrawableNowLovelace: bigint;
+  periodHeadroomLovelace: bigint;
+  scheduledCount: number;
+  vestingInProgressCount: number;
+  fullyVestedCount: number;
+  pastRecoveryCount: number;
+  unverifiedExcludedCount: number;
+  upcomingUnlocksByDate: UpcomingUnlockDaySummary[];
+  categorySpend: CategorySpendSummary[];
+}
+
 export interface StreamViewModel {
   txHash: string;
   outputIndex: number;
@@ -260,6 +280,7 @@ export interface ReadOnlyDashboardState {
   streams: StreamViewModel[];
   streamTotals: VerifiedStreamTotals;
   categoryBreakdown: CategorySpendSummary[];
+  operationsSummary: OperationsSummary;
   ignoredVestingUtxoCount: number;
   activity: ActivityEvent[];
 }
@@ -519,6 +540,97 @@ export function computeVerifiedStreamTotals(
     verifiedLockedLovelace,
     verifiedVestedLovelace,
     verifiedClaimableLovelace,
+  };
+}
+
+export function computeOperationsSummary(params: {
+  treasuryBalanceLovelace: bigint;
+  periodUsage: PeriodUsageView;
+  streams: StreamViewModel[];
+  categoryBreakdown: CategorySpendSummary[];
+  chainTimeMs: number;
+}): OperationsSummary {
+  let openVerifiedStreamsLockedLovelace = 0n;
+  let totalWithdrawableNowLovelace = 0n;
+  let scheduledCount = 0;
+  let vestingInProgressCount = 0;
+  let fullyVestedCount = 0;
+  let pastRecoveryCount = 0;
+  let unverifiedExcludedCount = 0;
+
+  const unlockBuckets = new Map<
+    string,
+    { streamCount: number; totalAmountLovelace: bigint }
+  >();
+
+  for (const stream of params.streams) {
+    if (!stream.verified) {
+      unverifiedExcludedCount += 1;
+      continue;
+    }
+
+    openVerifiedStreamsLockedLovelace += stream.heldLovelace;
+    totalWithdrawableNowLovelace += stream.claimableNowLovelace;
+
+    if (stream.status === "Scheduled") {
+      scheduledCount += 1;
+    } else if (stream.status === "Vesting") {
+      vestingInProgressCount += 1;
+    } else if (stream.status === "Fully Vested") {
+      fullyVestedCount += 1;
+    } else if (stream.status === "Recoverable") {
+      pastRecoveryCount += 1;
+    }
+
+    if (
+      params.chainTimeMs < stream.datum.endTime &&
+      stream.heldLovelace > stream.claimableNowLovelace &&
+      Number.isFinite(stream.datum.endTime)
+    ) {
+      const remainingToUnlock =
+        stream.heldLovelace - stream.claimableNowLovelace;
+      const dateUtc = new Date(stream.datum.endTime)
+        .toISOString()
+        .slice(0, 10);
+      const existing = unlockBuckets.get(dateUtc);
+      if (existing) {
+        existing.streamCount += 1;
+        existing.totalAmountLovelace += remainingToUnlock;
+      } else {
+        unlockBuckets.set(dateUtc, {
+          streamCount: 1,
+          totalAmountLovelace: remainingToUnlock,
+        });
+      }
+    }
+  }
+
+  const rawHeadroom =
+    params.periodUsage.maxSpendLovelace - params.periodUsage.activeSpentLovelace;
+  const periodHeadroomLovelace = rawHeadroom > 0n ? rawHeadroom : 0n;
+
+  const upcomingUnlocksByDate: UpcomingUnlockDaySummary[] = Array.from(
+    unlockBuckets.entries(),
+  )
+    .map(([dateUtc, data]) => ({
+      dateUtc,
+      streamCount: data.streamCount,
+      totalAmountLovelace: data.totalAmountLovelace,
+    }))
+    .sort((a, b) => a.dateUtc.localeCompare(b.dateUtc));
+
+  return {
+    treasuryBalanceLovelace: params.treasuryBalanceLovelace,
+    openVerifiedStreamsLockedLovelace,
+    totalWithdrawableNowLovelace,
+    periodHeadroomLovelace,
+    scheduledCount,
+    vestingInProgressCount,
+    fullyVestedCount,
+    pastRecoveryCount,
+    unverifiedExcludedCount,
+    upcomingUnlocksByDate,
+    categorySpend: params.categoryBreakdown,
   };
 }
 
@@ -1289,6 +1401,16 @@ export async function fetchReadOnlyDashboardState(
     .filter((e): e is ActivityEvent => e !== null)
     .sort((a, b) => b.blockHeight - a.blockHeight || b.blockTimeMs - a.blockTimeMs);
   const categoryBreakdown = computeCategorySpendSummary(streams, activity);
+  const treasuryBalanceLovelace = activeWalletUtxo
+    ? lovelaceFromAmount(activeWalletUtxo.amount)
+    : 0n;
+  const operationsSummary = computeOperationsSummary({
+    treasuryBalanceLovelace,
+    periodUsage,
+    streams,
+    categoryBreakdown,
+    chainTimeMs,
+  });
 
   const otherAssets = activeWalletUtxo
     ? activeWalletUtxo.amount.filter(
@@ -1308,9 +1430,7 @@ export async function fetchReadOnlyDashboardState(
       utxoRef: activeWalletUtxo
         ? `${activeWalletUtxo.tx_hash}#${activeWalletUtxo.output_index}`
         : null,
-      lovelace: activeWalletUtxo
-        ? lovelaceFromAmount(activeWalletUtxo.amount)
-        : 0n,
+      lovelace: treasuryBalanceLovelace,
       hasWalletNft: Boolean(
         activeWalletUtxo?.amount.some(
           (a) => a.unit === manifest.walletNftUnit && a.quantity === "1",
@@ -1324,6 +1444,7 @@ export async function fetchReadOnlyDashboardState(
     streams,
     streamTotals,
     categoryBreakdown,
+    operationsSummary,
     ignoredVestingUtxoCount: ignoredCount,
     activity,
   };
