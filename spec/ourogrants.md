@@ -162,3 +162,20 @@ datums) and enforces:
   beneficiary could sweep on the first partial claim.
 - **No non-ADA leakage (Rule 5)**: any native tokens held in the treasury
   cannot move out on a grant stream disbursement.
+
+## Batch releases
+
+Because `stream_guard` already sums `lovelace` across all outputs at `Script(vesting_hash)` and enforces `paid_out <= max_release` and per-output `VestingDatum` checks over every vesting output in the transaction, the off-chain SDK supports atomic multi-stream treasury disbursements (`releaseBatchParts` and `releaseBatch`) without modifying any on-chain validator.
+
+- **Batch inputs & helpers**: `BatchStreamSpec` specifies per-output `{ beneficiary, amountLovelace, startTime?, durationMs, graceMs }`. Pure constructors `payrollRunSpecs` (shared schedule across multiple recipients, allowing repeated beneficiaries) and `milestoneTrancheSpecs` (multiple tranches for one beneficiary, enforcing ascending `startTime` order) build `BatchStreamSpec[]` arrays.
+- **Accounting & output ordering**: A single `smart_wallet` `Spend` reduces wallet ADA by `total = sum(streams.amountLovelace)`, advances `lovelace_spending_period_limit`'s `acc_spend` by `total`, creates `N` `linear_vesting` UTxOs carrying exact ADA-only inline `VestingDatum` payloads, and maps returned `VestingStreamRecord[]` outputs in input order.
+- **Off-chain builder guards (`enforcePolicyChecks = true` by default)**: Enforces `1 <= N <= MAX_BATCH_STREAMS` (`10`), positive per-stream ADA `>= DEFAULT_VESTING_MIN_LOVELACE` (`1,500,000`), key-credential beneficiaries only (rejecting script beneficiaries), per-stream `durationMs >= minDurationMs`, `graceMs >= minGraceMs`, `startTime >= validUntil`, `total <= maxRelease`, and cumulative period spend `<= maxPeriodSpend`. Set `enforcePolicyChecks: false` only for negative testing against node/validator rejection.
+- **Measured sizing (`MAX_BATCH_STREAMS = 10`)**: Measured on Yaci DevKit with 2-of-3 co-signers (`2` key witnesses) and inline scripts (worst-case transaction byte size before reference-script compression, vs `14,500 B` cap and `60%` execution-unit caps against `16,384 B` / `16,500,000` mem / `10,000,000,000` steps):
+
+| Batch Size (`N`) | Signed Tx Size | Fee (lovelace) | Memory Units | Step Units |
+|---|---|---|---|---|
+| `3` (`live`) | `13,207 / 16,384 B` (`80.61%`) | `868,912` | `1,597,887` (`9.68%`) | `557,891,996` (`5.58%`) |
+| `3` | `13,207 / 16,384 B` (`80.61%`) | `867,781` | `1,587,135` (`9.62%`) | `550,815,487` (`5.51%`) |
+| `5` | `13,523 / 16,384 B` (`82.54%`) | `903,089` | `1,833,517` (`11.11%`) | `650,502,633` (`6.51%`) |
+| `8` | `13,997 / 16,384 B` (`85.43%`) | `956,050` | `2,203,090` (`13.35%`) | `800,033,352` (`8.00%`) |
+| `10` (`MAX_BATCH_STREAMS`) | `14,313 / 16,384 B` (`87.36%`) | `991,358` | `2,449,472` (`14.85%`) | `899,720,498` (`9.00%`) |
