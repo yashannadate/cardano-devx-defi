@@ -330,6 +330,8 @@ just build
 
 ## Creating a Stream Release (`just release`)
 
+> **Why stream creation is CLI/SDK rather than a single-wallet browser button:** Treasury funds are guarded by a `2-of-3` multisig `smart_wallet` and `stream_guard` on-chain, so stream creation is a `2-of-3` multisig CLI/SDK action (`just release` in `off-chain/`), while recipients claim vested ADA in the browser with Lace.
+
 Authorized multisig operators can release a new linear vesting stream on Preprod via CLI:
 
 1. Configure `off-chain/.env.local` from [`off-chain/.env.example`](off-chain/.env.example) with your Preprod provider key and 24-word `MNEMONIC`, keeping root `.env` at `CARDANO_NETWORK=preprod` and blank `INDEXER_URL`.

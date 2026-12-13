@@ -1128,6 +1128,14 @@ export function App() {
                   Treasury releases are signed with 2-of-3 approval via SDK and CLI. Configure your
                   stream parameters below and copy the deterministic release command.
                 </p>
+                <div className="og-recessed-box" style={{ fontSize: 12, lineHeight: 1.5 }}>
+                  <strong>Why there is no single-click browser submit:</strong> treasury funds are
+                  protected by a 2-of-3 multisig smart wallet and unit-tested, self-reviewed{" "}
+                  <span className="og-mono">stream_guard</span> rules on-chain, so stream creation
+                  runs via the off-chain SDK/CLI (<span className="og-mono">just release</span> in{" "}
+                  <span className="og-mono">off-chain/</span>) while recipients claim in-browser
+                  with Lace.
+                </div>
 
                 <div className="og-grid-4">
                   <div>
