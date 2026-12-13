@@ -681,6 +681,44 @@ button:disabled {
   color: var(--ink-light-primary);
 }
 
+.band-light .dark-card {
+  color: var(--ink-dark-primary);
+}
+
+.band-light .dark-card .kicker,
+.band-light .dark-card .eyebrow {
+  color: var(--purple-eyebrow-dark);
+}
+
+.band-light .dark-card .muted {
+  color: var(--ink-dark-muted);
+}
+
+.band-light .dark-card .compact-dl dt {
+  color: var(--ink-dark-muted);
+}
+
+.band-light .dark-card .compact-dl dd {
+  color: var(--ink-dark-primary);
+}
+
+.band-light .dark-card .pill {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: var(--border-dark);
+  color: var(--ink-dark-secondary);
+}
+
+.band-light .dark-card .progress-track {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: var(--border-dark);
+}
+
+.band-light .dark-card code {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: #f4f4f8;
+}
+
 /* 4-Step Flow Grid */
 .steps-grid {
   display: grid;
