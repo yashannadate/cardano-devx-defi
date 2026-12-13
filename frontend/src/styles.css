@@ -701,23 +701,6 @@ button {
   gap: 6px;
 }
 
-.og-home-wallet-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 10px 14px;
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--line-outline);
-  background: var(--bg-raised);
-}
-
-.og-home-wallet-bar.is-connected {
-  border-color: rgba(104, 183, 119, 0.42);
-  background: rgba(18, 39, 23, 0.45);
-}
-
 /* Hero Floating Coins + Circuit Stage */
 .og-hero-visual {
   position: relative;

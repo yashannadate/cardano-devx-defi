@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import type { ConnectedWalletState } from "../lib/claim-prereqs";
 import { shortenHash } from "../lib/ourogrants-data";
 import {
@@ -37,6 +38,15 @@ export function LaceWalletModal({
   onCopyAddress,
   onGoToClaim,
 }: LaceWalletModalProps) {
+  useEffect(() => {
+    if (!open || typeof window === "undefined") return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose, open]);
+
   if (!open) return null;
 
   return (
@@ -54,7 +64,7 @@ export function LaceWalletModal({
           <div className="og-modal-title-group">
             <span className="og-kicker-lavender">Lace Wallet · CIP-30</span>
             <h2 id="og-lace-dialog-title" className="og-modal-title">
-              {wallet ? "Lace Wallet Synced" : "Connect Lace Wallet"}
+              {wallet ? "Lace Wallet Connected" : "Connect Lace Wallet"}
             </h2>
           </div>
           <button
@@ -115,7 +125,7 @@ export function LaceWalletModal({
                 <div className="og-tile-label">Status</div>
                 <div className="og-tile-value og-text-emerald">
                   <span className="og-live-dot" aria-hidden="true" />
-                  <span>Connect synced</span>
+                  <span>Connected</span>
                 </div>
               </div>
               <div className="og-recessed-tile">

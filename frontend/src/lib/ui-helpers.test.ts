@@ -219,8 +219,12 @@ describe("OuroGrants frontend UI helpers", () => {
       isSynced: false,
     });
     expect(formatLaceButtonText({ connected: true, wrongNetwork: false })).toEqual({
-      label: "Connect",
+      label: "Connected",
       isSynced: true,
+    });
+    expect(formatLaceButtonText({ connected: true, wrongNetwork: true })).toEqual({
+      label: "Wrong Network",
+      isSynced: false,
     });
 
     const baseStream = makeSampleStream({ txHash: SAMPLE_HASH_A, status: "Scheduled" });

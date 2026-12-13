@@ -79,6 +79,7 @@ import {
 } from "./lib/ui-helpers";
 
 const AUTO_REFRESH_MS = 15_000;
+const WALLET_DISCONNECTED_KEY = "ourogrants_wallet_disconnected";
 
 function streamStatusPillClass(status: StreamStatus): string {
   switch (status) {
@@ -222,6 +223,15 @@ export function App() {
     let cancelled = false;
     const syncIfEnabled = async () => {
       try {
+        if (typeof window !== "undefined") {
+          try {
+            if (window.sessionStorage.getItem(WALLET_DISCONNECTED_KEY) === "1") {
+              return;
+            }
+          } catch {
+            // Ignore storage access restriction.
+          }
+        }
         const provider = getInstalledLaceProvider();
         if (!provider?.isEnabled) return;
         const enabled = await provider.isEnabled();
@@ -408,6 +418,13 @@ export function App() {
     setWalletError(null);
     setClaimError(null);
     try {
+      if (typeof window !== "undefined") {
+        try {
+          window.sessionStorage.removeItem(WALLET_DISCONNECTED_KEY);
+        } catch {
+          // Ignore storage access restriction.
+        }
+      }
       const provider = getInstalledLaceProvider();
       if (!provider) {
         throw new Error(
@@ -424,12 +441,20 @@ export function App() {
       setWalletApi(null);
       setWallet(null);
       setWalletError(sanitizeUserMessage(err instanceof Error ? err.message : String(err)));
+      setWalletModalOpen(true);
     } finally {
       setWalletConnecting(false);
     }
   }, []);
 
   const handleDisconnectWallet = useCallback(() => {
+    if (typeof window !== "undefined") {
+      try {
+        window.sessionStorage.setItem(WALLET_DISCONNECTED_KEY, "1");
+      } catch {
+        // Ignore storage access restriction.
+      }
+    }
     setWalletApi(null);
     setWallet(null);
     setWalletError(null);
@@ -650,16 +675,14 @@ export function App() {
             <button
               type="button"
               className={`og-btn og-btn-wallet ${laceButtonState.isSynced ? "is-synced" : ""}`}
-              onClick={() => setWalletModalOpen(true)}
+              onClick={() => {
+                setWalletError(null);
+                setWalletModalOpen(true);
+              }}
             >
               {laceButtonState.isSynced ? <span className="og-live-dot" aria-hidden="true" /> : null}
               <IconWallet size={15} className="og-text-emerald" />
               <span>{laceButtonState.label}</span>
-              {laceButtonState.isSynced && wallet ? (
-                <span className="og-pill og-pill-mint" style={{ padding: "1px 7px" }}>
-                  Connected
-                </span>
-              ) : null}
             </button>
 
             <button
@@ -771,42 +794,6 @@ export function App() {
                         : "Live: verified streams"}
                     </span>
                     <span>ADA streams only</span>
-                  </div>
-
-                  {/* Home Lace Wallet Connected Status */}
-                  <div className={`og-home-wallet-bar ${wallet ? "is-connected" : ""}`}>
-                    <div className="og-row-gap">
-                      {wallet ? (
-                        <>
-                          <span className="og-pill og-pill-mint">
-                            <IconCheckCircle size={12} />
-                            <span>Connected</span>
-                          </span>
-                          <span className="og-mono" style={{ fontSize: 12 }}>
-                            Lace · {shortenHash(wallet.changeAddress, 10, 6)}
-                          </span>
-                          <span className="og-pill og-pill-neutral">
-                            {wallet.collateralCount > 0 ? "Collateral Ready" : "Collateral Needed"}
-                          </span>
-                        </>
-                      ) : (
-                        <>
-                          <span className="og-pill og-pill-neutral">Lace Wallet</span>
-                          <span className="og-text-muted" style={{ fontSize: 12 }}>
-                            Connect Lace to claim vested streams
-                          </span>
-                        </>
-                      )}
-                    </div>
-
-                    <button
-                      type="button"
-                      className={`og-btn og-btn-sm ${wallet ? "og-btn-secondary" : "og-btn-primary"}`}
-                      onClick={() => setWalletModalOpen(true)}
-                    >
-                      <IconWallet size={14} />
-                      <span>{laceButtonState.label}</span>
-                    </button>
                   </div>
                 </div>
 
@@ -2285,7 +2272,10 @@ export function App() {
                       type="button"
                       className="og-btn og-btn-secondary"
                       disabled={walletConnecting}
-                      onClick={() => void handleConnectLace()}
+                      onClick={() => {
+                        setWalletError(null);
+                        setWalletModalOpen(true);
+                      }}
                     >
                       <IconWallet size={15} />
                       <span>{walletConnecting ? "Connecting..." : "Connect Wallet"}</span>

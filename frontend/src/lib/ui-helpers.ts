@@ -282,9 +282,9 @@ export function formatLaceButtonText(params: {
     return { label: "Connect Wallet", isSynced: false };
   }
   if (params.wrongNetwork) {
-    return { label: "Connect · Wrong Network", isSynced: false };
+    return { label: "Wrong Network", isSynced: false };
   }
-  return { label: "Connect", isSynced: true };
+  return { label: "Connected", isSynced: true };
 }
 
 /** Advances a StreamViewModel snapshot live to `chainTimeMs` using exact linear vesting rules. */
