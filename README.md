@@ -1,4 +1,4 @@
-# OuroGrants (`cardano-devx-defi`)
+# OuroGrants 
 
 **Autonomous grant treasury and linear ADA vesting on Cardano**, built by **Team OuroLabs** (Yash Annadate) on **ContractsLibrary v0.2.0** and scaffolded with [`cardano-init`](https://github.com/input-output-hk/cardano-init).
 
