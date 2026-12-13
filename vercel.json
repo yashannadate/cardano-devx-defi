@@ -1,0 +1,22 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "vite",
+  "installCommand": "cd frontend && npm install --no-fund --no-audit",
+  "buildCommand": "cd frontend && npm run build:client",
+  "outputDirectory": "frontend/dist/client",
+  "functions": {
+    "api/*.ts": {
+      "includeFiles": "deployments/*.json"
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/api/blockfrost/(.*)",
+      "destination": "/api/blockfrost?__subpath=$1"
+    },
+    {
+      "source": "/((?!api/|assets/|coins/).*)",
+      "destination": "/index.html"
+    }
+  ]
+}
