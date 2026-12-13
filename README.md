@@ -10,6 +10,13 @@
 
 ---
 
+## Live App & Demo Video
+
+- **Live Web App (Vercel)**: [https://ourogrants.vercel.app](https://ourogrants.vercel.app) *(serves the UI, public Preprod manifest, and serverless `/api/*` proxy; live chain telemetry requires `BLOCKFROST_PROJECT_ID` or `DEMETER_API_KEY` set in Vercel Environment Variables, or running `just frontend` locally)*
+- **Demo Video**: [Watch on Google Drive](https://drive.google.com/drive/folders/1f19SBGRS770Fe3yxFy8OuwVw_yBdjMIl?usp=sharing)
+
+---
+
 ## Screenshots
 
 Click any thumbnail or view link below to inspect the full-resolution UI capture from `http://127.0.0.1:4173`.
@@ -46,6 +53,8 @@ Click any thumbnail or view link below to inspect the full-resolution UI capture
 
 ## Contents
 
+- [Live App & Demo Video](#live-app--demo-video)
+- [Screenshots](#screenshots)
 - [Architecture](#architecture)
 - [On-Chain Protocol & Withdraw-0 Flow](#on-chain-protocol--withdraw-0-flow)
 - [Live Preprod Addresses, Policy IDs & Parameters](#live-preprod-addresses-policy-ids--parameters)
