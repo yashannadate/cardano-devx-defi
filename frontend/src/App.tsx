@@ -736,6 +736,9 @@ export function App() {
                     on Cardano. Recipients verify stream receipts and claim directly in the browser
                     with Lace.
                   </p>
+                  <p className="og-mono og-text-muted" style={{ margin: 0, fontSize: 13 }}>
+                    Streams are ADA only in this version.
+                  </p>
                   <div className="og-hero-cta-row">
                     <button
                       type="button"

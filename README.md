@@ -18,7 +18,7 @@ Every spending transaction from the treasury smart wallet is checked by two with
 
 ## How It Works
 
-OuroGrants composes four audited-pattern reference validators from **ContractsLibrary v0.2.0** with one custom validator (`on-chain/validators/stream_guard.ak`). Full protocol invariants and transaction structures are documented in [`spec/ourogrants.md`](spec/ourogrants.md).
+OuroGrants composes four reference validators from **ContractsLibrary v0.2.0** with one custom validator (`on-chain/validators/stream_guard.ak`). Full protocol invariants and transaction structures are documented in [`spec/ourogrants.md`](spec/ourogrants.md).
 
 1. **`settings` (ContractsLibrary v0.2.0)**  
    A one-shot NFT UTxO carrying `WalletConfig { members, threshold }`. Read as a reference input by `smart_wallet` on every disbursement so signer membership can be updated under governance without redeploying the treasury address.
@@ -181,6 +181,13 @@ Authorized treasury operators can release a new grant stream on Preprod from `of
 - **Single throwaway mnemonic for Preprod demo signers**: All three multisig signer credentials in `deployments/preprod.json` (`threshold = 2` of `3`) are derived from account indices `0`, `1`, and `2` of a single throwaway mnemonic in `off-chain/.env.local`.
 - **Recovery `locker` key & recovery window**: Account `0` of that throwaway mnemonic is configured as `stream_guard.locker`; it is both one of the multisig signers and the recovery credential able to reclaim unclaimed ADA from any stream strictly after `recovery_time`.
 - **`stream_guard` is ADA-only**: Both the treasury outflow check (`paid_out <= total_vesting_ada`) and every created `linear_vesting` output strictly enforce ADA-only payouts (`assets.without_lovelace` zero) while locking non-ADA wallet assets unchanged on the wallet continuation UTxO.
+
+---
+
+## Also built (SDK and devnet tests only, not deployed to Preprod, not in the UI)
+
+- **Batch releases (`off-chain/src/ourogrants.ts`, `spec/ourogrants.md`)**: `releaseBatch`, `payrollRunSpecs`, and `milestoneTrancheSpecs` build atomic multi-output release transactions verified in Yaci DevKit tests, not used in a Preprod batch deployment or interactive browser release builder.
+- **Public accounting labels (`metadata 67400`)**: Optional release metadata under transaction label `67400` (`program`, `category`, `memo`, `evidenceHash`) provides public accounting visibility only and is **not on-chain enforcement** (`stream_guard` does not validate transaction metadata).
 
 ---
 
