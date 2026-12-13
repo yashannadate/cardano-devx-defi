@@ -1,5 +1,19 @@
-import { useCallback, useEffect, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useState } from "react";
 
+import {
+  AdaStreamCoin,
+  HeroStreamWave,
+  IconArrowLeft,
+  IconCheck,
+  IconCopy,
+  IconExternal,
+  IconRefresh,
+  IconShield,
+  IconWallet,
+  OuroGrantsMark,
+  StreamFlowConnector,
+  TokenBadgeSvg,
+} from "./components/Icons.js";
 import {
   type Cip30WalletApi,
   type ConnectedWalletState,
@@ -24,6 +38,18 @@ import {
   type StreamStatus,
   streamHashHref,
 } from "./lib/ourogrants-data.js";
+import {
+  buildClaimLinkUrl,
+  CLI_RELEASE_TEMPLATE,
+  filterDashboardActivity,
+  filterDashboardStreams,
+  formatCountdownMs,
+  formatLaceNavbarStatus,
+  inferTokenSymbol,
+  normalizeProfileParam,
+  OFFCHAIN_SDK_BUILDERS,
+  parseStreamRefInput,
+} from "./lib/ui-helpers.js";
 
 interface HealthResponse {
   ok: boolean;
@@ -41,8 +67,9 @@ interface DeploymentsListResponse {
 
 function readInitialProfileParam(): string | null {
   if (typeof window === "undefined") return null;
-  const param = new URLSearchParams(window.location.search).get("profile")?.trim();
-  return param && /^[a-zA-Z0-9_-]+$/.test(param) ? param : null;
+  return normalizeProfileParam(
+    new URLSearchParams(window.location.search).get("profile"),
+  );
 }
 
 const POLL_INTERVAL_MS = 15_000;
@@ -61,11 +88,15 @@ export function App() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [copiedText, setCopiedText] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const [urlHash, setUrlHash] = useState(() =>
     typeof window !== "undefined" ? window.location.hash : "",
   );
+  const [manualClaimView, setManualClaimView] = useState(false);
+  const [streamLookupInput, setStreamLookupInput] = useState("");
+  const [streamLookupError, setStreamLookupError] = useState<string | null>(null);
+
   const [selectedResolution, setSelectedResolution] =
     useState<ResolvedStreamResult | null>(null);
   const [resolvingSelected, setResolvingSelected] = useState(false);
@@ -84,64 +115,70 @@ export function App() {
   const selectedStreamRef = parseStreamHash(urlHash);
   const hasMalformedStreamHash =
     urlHash.startsWith("#stream=") && !selectedStreamRef;
+  const isClaimViewOpen = Boolean(
+    selectedStreamRef || hasMalformedStreamHash || manualClaimView,
+  );
 
   const activeProfile = explicitProfile ?? defaultProfile;
 
-  const loadAll = useCallback(async (isBackground = false) => {
-    if (isBackground) {
-      setRefreshing(true);
-    } else {
-      setLoading(true);
-    }
-    try {
-      const deploymentUrl = explicitProfile
-        ? `/api/deployment?profile=${encodeURIComponent(explicitProfile)}`
-        : "/api/deployment";
-      const [healthRes, profilesRes, depRes] = await Promise.all([
-        fetch("/api/health"),
-        fetch("/api/deployments"),
-        fetch(deploymentUrl),
-      ]);
-      const healthJson = (await healthRes.json()) as HealthResponse;
-      setHealth(healthJson);
-
-      if (profilesRes.ok) {
-        const profilesJson =
-          (await profilesRes.json()) as DeploymentsListResponse;
-        if (Array.isArray(profilesJson.profiles)) {
-          setAvailableProfiles(profilesJson.profiles);
-        }
-        if (profilesJson.defaultProfile) {
-          setDefaultProfile(profilesJson.defaultProfile);
-        }
+  const loadAll = useCallback(
+    async (isBackground = false) => {
+      if (isBackground) {
+        setRefreshing(true);
+      } else {
+        setLoading(true);
       }
+      try {
+        const deploymentUrl = explicitProfile
+          ? `/api/deployment?profile=${encodeURIComponent(explicitProfile)}`
+          : "/api/deployment";
+        const [healthRes, profilesRes, depRes] = await Promise.all([
+          fetch("/api/health"),
+          fetch("/api/deployments"),
+          fetch(deploymentUrl),
+        ]);
+        const healthJson = (await healthRes.json()) as HealthResponse;
+        setHealth(healthJson);
 
-      if (!depRes.ok) {
-        const profileLabel = explicitProfile ?? "preprod";
-        throw new Error(
-          `Deployment manifest missing (${depRes.status}). Ensure deployments/${profileLabel}.json exists.`,
-        );
-      }
-      const depJson = (await depRes.json()) as DeploymentManifest;
-      setManifest(depJson);
+        if (profilesRes.ok) {
+          const profilesJson =
+            (await profilesRes.json()) as DeploymentsListResponse;
+          if (Array.isArray(profilesJson.profiles)) {
+            setAvailableProfiles(profilesJson.profiles);
+          }
+          if (profilesJson.defaultProfile) {
+            setDefaultProfile(profilesJson.defaultProfile);
+          }
+        }
 
-      if (!healthJson.configured) {
+        if (!depRes.ok) {
+          const profileLabel = explicitProfile ?? "preprod";
+          throw new Error(
+            `Deployment manifest missing (${depRes.status}). Ensure deployments/${profileLabel}.json exists.`,
+          );
+        }
+        const depJson = (await depRes.json()) as DeploymentManifest;
+        setManifest(depJson);
+
+        if (!healthJson.configured) {
+          setError(null);
+          return;
+        }
+
+        const state = await fetchReadOnlyDashboardState(depJson);
+        setDashboard(state);
         setError(null);
-        return;
+      } catch (err) {
+        setError(
+          err instanceof Error ? err.message : "Failed to load chain data",
+        );
+      } finally {
+        setLoading(false);
+        setRefreshing(false);
       }
-
-      const state = await fetchReadOnlyDashboardState(depJson);
-      setDashboard(state);
-      setError(null);
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to load chain data",
-      );
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
-  }, [explicitProfile]);
+    },
+    [explicitProfile],
+  );
 
   useEffect(() => {
     void loadAll(false);
@@ -156,10 +193,17 @@ export function App() {
       setUrlHash(window.location.hash);
       setClaimError(null);
       setClaimTxHash(null);
+      setStreamLookupError(null);
     };
     window.addEventListener("hashchange", onHashChange);
     return () => window.removeEventListener("hashchange", onHashChange);
   }, []);
+
+  useEffect(() => {
+    if (selectedStreamRef) {
+      setStreamLookupInput(selectedStreamRef.outRef);
+    }
+  }, [selectedStreamRef?.outRef]);
 
   useEffect(() => {
     if (!selectedStreamRef || !manifest || !health?.configured) {
@@ -262,6 +306,8 @@ export function App() {
   function openStreamHash(href: string) {
     window.location.hash = href;
     setUrlHash(window.location.hash);
+    setManualClaimView(true);
+    setStreamLookupError(null);
   }
 
   function clearStreamHash() {
@@ -269,9 +315,57 @@ export function App() {
       window.location.hash = "";
     }
     setUrlHash("");
+    setManualClaimView(false);
     setSelectedResolution(null);
+    setStreamLookupError(null);
     setClaimError(null);
     setClaimTxHash(null);
+  }
+
+  function toggleClaimViewFromNavbar() {
+    if (isClaimViewOpen) {
+      clearStreamHash();
+      return;
+    }
+    setManualClaimView(true);
+    setStreamLookupError(null);
+    const fallbackOutRef =
+      dashboard?.streams[0]?.outRef ??
+      (manifest?.transactions.release
+        ? `${manifest.transactions.release}#0`
+        : "");
+    if (!selectedStreamRef && fallbackOutRef) {
+      setStreamLookupInput(fallbackOutRef);
+    }
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  function navigateToSection(sectionId: string) {
+    if (isClaimViewOpen) {
+      clearStreamHash();
+      window.setTimeout(() => {
+        document
+          .getElementById(sectionId)
+          ?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }, 40);
+      return;
+    }
+    document
+      .getElementById(sectionId)
+      ?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  function handleStreamLookupSubmit(event: FormEvent) {
+    event.preventDefault();
+    const parsed = parseStreamRefInput(streamLookupInput);
+    if (!parsed) {
+      setStreamLookupError(
+        "Enter a valid stream reference formatted as <64-hex-txhash>#<index>.",
+      );
+      return;
+    }
+    setStreamLookupError(null);
+    openStreamHash(streamHashHref(parsed.txHash, parsed.outputIndex));
   }
 
   async function handleClaimWithLace() {
@@ -311,7 +405,7 @@ export function App() {
   }
 
   function handleProfileChange(nextProfile: string) {
-    const cleaned = nextProfile.trim();
+    const cleaned = normalizeProfileParam(nextProfile);
     if (!cleaned || cleaned === activeProfile) return;
     setDashboard(null);
     setSelectedResolution(null);
@@ -326,13 +420,13 @@ export function App() {
     }
   }
 
-  async function handleCopy(label: string, value: string) {
+  async function handleCopy(key: string, value: string) {
     try {
       await navigator.clipboard.writeText(value);
-      setCopiedText(label);
-      window.setTimeout(() => setCopiedText(null), 1500);
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey(null), 1600);
     } catch {
-      // Ignore clipboard unavailability
+      setCopiedKey(null);
     }
   }
 
@@ -350,38 +444,43 @@ export function App() {
     new Set([...availableProfiles, activeProfile].filter(Boolean)),
   );
   const filteredStreams = dashboard
-    ? dashboard.streams.filter((s) => {
-        const catOk =
-          categoryFilter === "all" ||
-          (s.accountingMetadata?.category ?? "Uncategorized") ===
-            categoryFilter;
-        const statusOk =
-          statusFilter === "all" || s.status === statusFilter;
-        return catOk && statusOk;
+    ? filterDashboardStreams(dashboard.streams, {
+        category: categoryFilter,
+        status: statusFilter,
       })
     : [];
+  const filteredActivity = dashboard
+    ? filterDashboardActivity(dashboard.activity, categoryFilter)
+    : [];
 
-  function scrollToElement(id: string) {
-    if (typeof document !== "undefined") {
-      document
-        .getElementById(id)
-        ?.scrollIntoView({ behavior: "smooth", block: "start" });
-    }
-  }
+  const laceBadge = formatLaceNavbarStatus(walletState);
+  const periodRemainingMs = dashboard
+    ? Math.max(
+        0,
+        dashboard.periodUsage.activePeriodEndMs - dashboard.chainTip.timeMs,
+      )
+    : 0;
 
   function handleSelectStatusFromRollup(status: StreamStatus) {
     setStatusFilter((prev) => (prev === status ? "all" : status));
-    scrollToElement("active-streams-section");
+    document
+      .getElementById("active-streams-section")
+      ?.scrollIntoView({ behavior: "smooth", block: "start" });
   }
-  const filteredActivity = dashboard
-    ? categoryFilter === "all"
-      ? dashboard.activity
-      : dashboard.activity.filter(
-          (e) =>
-            (e.accountingMetadata?.category ?? "Uncategorized") ===
-            categoryFilter,
-        )
-    : [];
+
+  function renderCopyButton(key: string, value: string, idleLabel: string) {
+    const isCopied = copiedKey === key;
+    return (
+      <button
+        type="button"
+        className="btn-copy"
+        onClick={() => void handleCopy(key, value)}
+      >
+        {isCopied ? <IconCheck size={14} /> : <IconCopy size={14} />}
+        <span>{isCopied ? "Copied" : idleLabel}</span>
+      </button>
+    );
+  }
 
   function renderAccountingMetaTags(
     meta: AccountingMetadata | null | undefined,
@@ -406,1187 +505,1727 @@ export function App() {
         )}
         {meta.evidenceHash && (
           <span className="small muted mono" title={meta.evidenceHash}>
-            Evidence: {showFullMemo ? meta.evidenceHash : shortenHash(meta.evidenceHash, 10, 8)}
+            Evidence:{" "}
+            {showFullMemo
+              ? meta.evidenceHash
+              : shortenHash(meta.evidenceHash, 10, 8)}
           </span>
         )}
       </div>
     );
   }
 
+  const quickStreamChoices =
+    dashboard && dashboard.streams.length > 0
+      ? dashboard.streams.map((s) => ({
+          outRef: s.outRef,
+          label: `${shortenHash(s.txHash, 8, 6)}#${s.outputIndex} (${s.status})`,
+        }))
+      : manifest?.transactions.release
+        ? [
+            {
+              outRef: `${manifest.transactions.release}#0`,
+              label: `Manifest Release (${shortenHash(manifest.transactions.release, 8, 6)}#0)`,
+            },
+          ]
+        : [];
+
   return (
-    <main className="page">
-      <header className="hero">
-        <div>
-          <p className="eyebrow">OuroGrants • OuroLabs Treasury &amp; Vesting</p>
-          <h1>Autonomous Grant Treasury Dashboard</h1>
-        </div>
-        <div className="hero-actions">
-          <label className="profile-select-wrap">
-            <span className="small muted">Profile</span>
-            <select
-              className="profile-select"
-              aria-label="Deployment profile"
-              value={activeProfile}
-              onChange={(e) => handleProfileChange(e.target.value)}
-              disabled={loading || refreshing}
-            >
-              {profileChoices.map((profile) => (
-                <option key={profile} value={profile}>
-                  deployments/{profile}.json
-                </option>
-              ))}
-            </select>
-          </label>
-          <span className={`badge ${health?.configured ? "ok" : "warn"}`}>
-            {health
-              ? `${network} • ${health.providerMode}`
-              : "connecting..."}
-          </span>
-          <button
-            type="button"
-            className="btn-secondary"
-            onClick={() => void loadAll(true)}
-            disabled={loading || refreshing}
+    <>
+      {/* Sticky Top Navbar */}
+      <header className="navbar">
+        <div className="navbar-inner">
+          <a
+            href="#overview-section"
+            className="brand-lockup"
+            onClick={(e) => {
+              e.preventDefault();
+              navigateToSection("overview-section");
+            }}
           >
-            {refreshing ? "Refreshing..." : "Refresh Chain"}
-          </button>
+            <OuroGrantsMark />
+            <div>
+              <div className="brand-title">OuroGrants</div>
+              <div className="brand-sub">Cardano Treasury &amp; Vesting</div>
+            </div>
+          </a>
+
+          <nav className="nav-links" aria-label="Primary sections">
+            <a
+              href="#overview-section"
+              className="nav-link"
+              onClick={(e) => {
+                e.preventDefault();
+                navigateToSection("overview-section");
+              }}
+            >
+              Overview
+            </a>
+            <a
+              href="#programs-categories-section"
+              className="nav-link"
+              onClick={(e) => {
+                e.preventDefault();
+                navigateToSection("programs-categories-section");
+              }}
+            >
+              Programs &amp; Categories
+            </a>
+            <a
+              href="#streams-contracts-section"
+              className="nav-link"
+              onClick={(e) => {
+                e.preventDefault();
+                navigateToSection("streams-contracts-section");
+              }}
+            >
+              Streams &amp; Contracts
+            </a>
+            <a
+              href="#cli-reference-section"
+              className="nav-link"
+              onClick={(e) => {
+                e.preventDefault();
+                navigateToSection("cli-reference-section");
+              }}
+            >
+              CLI Reference
+            </a>
+            <button
+              type="button"
+              className={`nav-toggle ${isClaimViewOpen ? "active" : ""}`}
+              onClick={toggleClaimViewFromNavbar}
+            >
+              <IconWallet size={15} />
+              <span>Claim View (#stream=...)</span>
+            </button>
+          </nav>
+
+          <div className="nav-controls">
+            <label className="profile-select-wrap">
+              <span className="small muted">Switch Deployment Profile</span>
+              <select
+                className="profile-select"
+                aria-label="Switch Deployment Profile"
+                value={activeProfile}
+                onChange={(e) => handleProfileChange(e.target.value)}
+                disabled={loading || refreshing}
+              >
+                {profileChoices.map((profile) => (
+                  <option key={profile} value={profile}>
+                    deployments/{profile}.json
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <span className={`badge ${health?.configured ? "ok" : "warn"}`}>
+              {health
+                ? `${network} • ${health.providerMode}`
+                : "Proxy connecting..."}
+            </span>
+
+            <button
+              type="button"
+              className={`pill ${laceBadge.tone === "ok" ? "badge ok" : laceBadge.tone === "error" ? "badge err" : ""}`}
+              onClick={() => {
+                if (!isClaimViewOpen) {
+                  toggleClaimViewFromNavbar();
+                } else if (!laceApi) {
+                  void handleConnectLace();
+                }
+              }}
+              title="Inspect or connect Lace Preprod CIP-30 wallet in Claim View"
+            >
+              <IconWallet size={14} />
+              <span>{laceBadge.label}</span>
+            </button>
+          </div>
         </div>
       </header>
 
-      <section className="chain-bar card">
-        <div className="chain-bar-left">
-          <span className="pill">Chain Clock (blocks/latest)</span>
-          <strong>
-            {dashboard
-              ? formatChainUtc(dashboard.chainTip.timeMs)
-              : loading
-                ? "Syncing chain tip..."
-                : "Unavailable"}
-          </strong>
-        </div>
-        <div className="chain-bar-meta">
-          <span>
-            Block: <strong>{dashboard?.chainTip.height ?? "—"}</strong>
-          </span>
-          <span>
-            Slot: <strong>{dashboard?.chainTip.slot ?? "—"}</strong>
-          </span>
-          <span>
-            Epoch: <strong>{dashboard?.chainTip.epoch ?? "—"}</strong>
-          </span>
-          <span className="muted">Auto-poll 15s (never browser clock)</span>
-        </div>
-      </section>
-
-      {health && !health.configured && health.message && (
-        <section className="card warn-box">
-          <strong>Provider Key Required:</strong> {health.message}
-        </section>
-      )}
-
-      {error && (
-        <section className="card error-box">
-          <div>
-            <strong>Chain Query Error:</strong> {error}
-          </div>
-          <button
-            type="button"
-            className="btn-secondary"
-            onClick={() => void loadAll(false)}
-          >
-            Retry
-          </button>
-        </section>
-      )}
-
-      {hasMalformedStreamHash && (
-        <section className="card error-box">
-          <div>
-            <strong>Invalid Stream Link:</strong> Expected{" "}
-            <code>#stream=&lt;64-hex-txhash&gt;#&lt;index&gt;</code>.
-          </div>
-          <button
-            type="button"
-            className="btn-secondary"
-            onClick={clearStreamHash}
-          >
-            Back to Full Dashboard
-          </button>
-        </section>
-      )}
-
-      {/* Single-Stream Claim View (#stream=<txhash>#<index>) */}
-      {selectedStreamRef && (
-        <section className="card section-spacer single-stream-view">
-          <div className="section-header">
+      <main className="page">
+        {health && !health.configured && health.message && (
+          <section className="warn-box section-spacer">
             <div>
-              <p className="eyebrow">Single Stream Claim View</p>
-              <h2 className="mono">{shortenHash(selectedStreamRef.txHash, 14, 10)}#{selectedStreamRef.outputIndex}</h2>
+              <strong>Provider Key Required:</strong> {health.message}
             </div>
-            <div className="hero-actions">
-              <button
-                type="button"
-                className="btn-secondary"
-                onClick={() =>
-                  void handleCopy(
-                    "claim-link",
-                    `${window.location.origin}/${streamHashHref(selectedStreamRef.txHash, selectedStreamRef.outputIndex)}`,
-                  )
-                }
-              >
-                {copiedText === "claim-link" ? "Link Copied" : "Copy Claim Link"}
-              </button>
-              <button
-                type="button"
-                className="btn-secondary"
-                onClick={clearStreamHash}
-              >
-                ← Back to Overview
-              </button>
-            </div>
-          </div>
+          </section>
+        )}
 
-          {!health?.configured ? (
-            <div className="empty-state">
-              Configure a Preprod provider key in{" "}
-              <code>frontend/.env.local</code> to inspect and claim this stream.
+        {error && (
+          <section className="error-box section-spacer">
+            <div>
+              <strong>Chain Query Error:</strong> {error}
             </div>
-          ) : resolvingSelected && !selectedResolution ? (
-            <p className="muted">Inspecting stream UTxO on Preprod...</p>
-          ) : selectedResolution?.kind === "not-found" ? (
-            <div className="error-box">
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => void loadAll(false)}
+            >
+              <IconRefresh size={15} />
+              <span>Retry</span>
+            </button>
+          </section>
+        )}
+
+        {/* Single-Stream Claim View (#stream=<txhash>#<index>) */}
+        {isClaimViewOpen && (
+          <section
+            id="claim-view-section"
+            className="card og-panel-enter"
+            key={selectedStreamRef?.outRef ?? (hasMalformedStreamHash ? "malformed" : "lookup")}
+          >
+            <div className="section-header">
               <div>
-                <strong>Stream Not Found / Rejected:</strong>{" "}
-                {selectedResolution.reason}
+                <p className="kicker">Single Stream Beneficiary Claim</p>
+                <h1 className={selectedStreamRef ? "mono" : ""}>
+                  {selectedStreamRef
+                    ? `${shortenHash(selectedStreamRef.txHash, 14, 10)}#${selectedStreamRef.outputIndex}`
+                    : "Load a Vesting Stream (#stream=<txhash>#<index>)"}
+                </h1>
+              </div>
+              <div className="hero-actions">
+                {selectedStreamRef &&
+                  renderCopyButton(
+                    "claim-ref-top",
+                    selectedStreamRef.outRef,
+                    "Copy Stream Ref",
+                  )}
+                {selectedStreamRef &&
+                  renderCopyButton(
+                    "claim-link-top",
+                    buildClaimLinkUrl(
+                      typeof window !== "undefined" ? window.location.origin : "",
+                      selectedStreamRef.txHash,
+                      selectedStreamRef.outputIndex,
+                    ),
+                    "Copy Claim Link",
+                  )}
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={clearStreamHash}
+                >
+                  <IconArrowLeft size={15} />
+                  <span>Back to Overview</span>
+                </button>
               </div>
             </div>
-          ) : selectedResolution ? (
-            (() => {
-              const stream = selectedResolution.stream;
-              const isUnspent = selectedResolution.kind === "unspent";
-              const chainTimeMs = dashboard?.chainTip.timeMs ?? Date.now();
-              const prereqs = evaluateClaimPrerequisites({
-                stream,
-                isUnspent,
-                walletState,
-                chainTimeMs,
-              });
-              const checkList = [
-                prereqs.checks.networkPreprod,
-                prereqs.checks.beneficiaryMatch,
-                prereqs.checks.collateralExists,
-                prereqs.checks.claimableAboveMinimum,
-              ];
 
-              return (
-                <>
-                  {selectedResolution.kind === "spent" && (
-                    <div className="warn-box section-spacer">
-                      <strong>Stream Already Spent:</strong>{" "}
-                      {selectedResolution.reason}{" "}
-                      <a
-                        href={cardanoscanTxUrl(network, stream.txHash)}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="link"
-                      >
-                        View creation tx on Cardanoscan ↗
-                      </a>
-                    </div>
-                  )}
+            <form className="lookup-form" onSubmit={handleStreamLookupSubmit}>
+              <input
+                type="text"
+                className="text-input"
+                aria-label="Stream UTxO out-ref"
+                placeholder="Paste <64-hex-txhash>#<index> or #stream=<txhash>#<index>"
+                value={streamLookupInput}
+                onChange={(e) => {
+                  setStreamLookupInput(e.target.value);
+                  setStreamLookupError(null);
+                }}
+              />
+              <button type="submit" className="btn-primary">
+                Load Stream
+              </button>
+              {quickStreamChoices.slice(0, 3).map((item) => (
+                <button
+                  key={item.outRef}
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => openStreamHash(`#stream=${item.outRef}`)}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </form>
 
-                  {!stream.verified && (
-                    <p className="unverified-note small">
-                      Unverified stream: the transaction that created this UTxO
-                      did not spend the treasury wallet UTxO carrying the WALLET
-                      NFT.
-                    </p>
-                  )}
+            {streamLookupError && (
+              <div className="error-box small-gap">{streamLookupError}</div>
+            )}
 
-                  <div
-                    className={`stream-card ${stream.verified ? "" : "stream-unverified"}`}
-                  >
-                    <div className="stream-top">
+            {hasMalformedStreamHash && (
+              <div className="error-box small-gap">
+                <div>
+                  <strong>Invalid Stream Link:</strong> Expected{" "}
+                  <code>#stream=&lt;64-hex-txhash&gt;#&lt;index&gt;</code>.
+                </div>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={clearStreamHash}
+                >
+                  Back to Overview
+                </button>
+              </div>
+            )}
+
+            {selectedStreamRef && !health?.configured && (
+              <div className="empty-state small-gap">
+                Configure a Preprod provider key in{" "}
+                <code>frontend/.env.local</code> to inspect and claim this
+                stream.
+              </div>
+            )}
+
+            {selectedStreamRef &&
+              health?.configured &&
+              resolvingSelected &&
+              !selectedResolution && (
+                <p className="muted">
+                  Inspecting stream UTxO on {network}...
+                </p>
+              )}
+
+            {selectedStreamRef &&
+              health?.configured &&
+              selectedResolution?.kind === "not-found" && (
+                <div className="error-box small-gap">
+                  <div>
+                    <strong>Stream Not Found / Rejected:</strong>{" "}
+                    {selectedResolution.reason}
+                  </div>
+                </div>
+              )}
+
+            {selectedStreamRef &&
+              health?.configured &&
+              selectedResolution &&
+              selectedResolution.kind !== "not-found" &&
+              (() => {
+                const stream = selectedResolution.stream;
+                const isUnspent = selectedResolution.kind === "unspent";
+                const chainTimeMs = dashboard?.chainTip.timeMs ?? Date.now();
+                const prereqs = evaluateClaimPrerequisites({
+                  stream,
+                  isUnspent,
+                  walletState,
+                  chainTimeMs,
+                });
+                const checkList = [
+                  prereqs.checks.networkPreprod,
+                  prereqs.checks.beneficiaryMatch,
+                  prereqs.checks.collateralExists,
+                  prereqs.checks.claimableAboveMinimum,
+                ];
+
+                return (
+                  <>
+                    {/* Flow header with StreamFlowConnector */}
+                    <div className="claim-flow-header">
                       <div>
+                        <p className="kicker">Treasury Sender (smart_wallet)</p>
+                        <div className="mono small">
+                          {manifest
+                            ? shortenHash(manifest.scriptAddresses.wallet, 14, 10)
+                            : "—"}
+                        </div>
+                        <div className="muted small mono">
+                          Locker: {shortenHash(stream.datum.locker.hash, 12, 8)}
+                        </div>
+                      </div>
+
+                      <div className="claim-flow-connector">
+                        <StreamFlowConnector />
+                        <span
+                          className={`status-pill ${stream.verified ? "status-verified" : "status-unverified"}`}
+                        >
+                          {stream.verified ? "Verified Origin" : "Unverified"}
+                        </span>
+                      </div>
+
+                      <div>
+                        <p className="kicker">
+                          Recipient ({stream.datum.beneficiary.kind})
+                        </p>
+                        <div className="mono small">
+                          {shortenHash(stream.datum.beneficiary.hash, 14, 10)}
+                        </div>
+                        <div className="muted small">
+                          {isUnspent ? stream.status : "Already Spent"}
+                        </div>
+                      </div>
+                    </div>
+
+                    {selectedResolution.kind === "spent" && (
+                      <div className="warn-box small-gap">
+                        <div>
+                          <strong>Stream Already Spent:</strong>{" "}
+                          {selectedResolution.reason}
+                        </div>
                         <a
                           href={cardanoscanTxUrl(network, stream.txHash)}
                           target="_blank"
                           rel="noreferrer"
-                          className="mono link"
+                          className="link"
                         >
-                          {stream.outRef} ↗
+                          <span>View creation tx</span>
+                          <IconExternal size={14} />
                         </a>
-                        <div className="small muted">
-                          Beneficiary ({stream.datum.beneficiary.kind}):{" "}
-                          <span className="mono">
-                            {stream.datum.beneficiary.hash}
+                      </div>
+                    )}
+
+                    {!stream.verified && (
+                      <p className="unverified-note small">
+                        Unverified stream: the transaction that created this
+                        UTxO did not spend the treasury wallet UTxO carrying the
+                        WALLET NFT.
+                      </p>
+                    )}
+
+                    <div
+                      className={`stream-card small-gap ${stream.verified ? "" : "stream-unverified"}`}
+                    >
+                      <div className="stream-top">
+                        <div>
+                          <a
+                            href={cardanoscanTxUrl(network, stream.txHash)}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="mono link"
+                          >
+                            <span>{stream.outRef}</span>
+                            <IconExternal size={14} />
+                          </a>
+                          <div className="small muted">
+                            Beneficiary ({stream.datum.beneficiary.kind}):{" "}
+                            <span className="mono">
+                              {stream.datum.beneficiary.hash}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="badge-group">
+                          <span
+                            className={`status-pill ${stream.verified ? "status-verified" : "status-unverified"}`}
+                          >
+                            {stream.verified ? "Verified" : "Unverified"}
+                          </span>
+                          <span
+                            className={`status-pill ${isUnspent ? `status-${stream.status.toLowerCase().replace(/\s+/g, "-")}` : "status-spent"}`}
+                          >
+                            {isUnspent ? stream.status : "Already Spent"}
                           </span>
                         </div>
-                        <div className="small muted">
-                          Recovery Locker ({stream.datum.locker.kind}):{" "}
-                          <span className="mono">{stream.datum.locker.hash}</span>
-                        </div>
                       </div>
-                      <div className="badge-group">
-                        <span
-                          className={`status-pill ${stream.verified ? "status-verified" : "status-unverified"}`}
-                        >
-                          {stream.verified ? "Verified" : "Unverified"}
-                        </span>
-                        <span
-                          className={`status-pill ${isUnspent ? `status-${stream.status.toLowerCase().replace(/\s+/g, "-")}` : "status-spent"}`}
-                        >
-                          {isUnspent ? stream.status : "Already Spent"}
-                        </span>
+
+                      <div className="progress-track">
+                        <div
+                          className="progress-fill ok-fill"
+                          style={{ width: `${stream.vestedPercent}%` }}
+                        />
                       </div>
-                    </div>
 
-                    <div className="progress-track">
-                      <div
-                        className="progress-fill ok-fill"
-                        style={{ width: `${stream.vestedPercent}%` }}
-                      />
-                    </div>
-
-                    <div className="stream-metrics">
-                      <div>
-                        <span className="muted small">Vested (at chain tip)</span>
+                      <div className="stream-metrics">
                         <div>
-                          <strong>{formatAda(stream.vestedLovelace)}</strong> /{" "}
-                          {formatAda(stream.totalAdaLovelace)} ({stream.vestedPercent}%)
+                          <span className="muted small">Vested (at chain tip)</span>
+                          <div className="inline-token-amount">
+                            <TokenBadgeSvg symbol="tADA" />
+                            <strong>{formatAda(stream.vestedLovelace)}</strong>
+                            <span className="muted small">
+                              / {formatAda(stream.totalAdaLovelace)} ({stream.vestedPercent}%)
+                            </span>
+                          </div>
                         </div>
-                      </div>
-                      <div>
-                        <span className="muted small">Withdrawable Now</span>
                         <div>
-                          <strong>
-                            {isUnspent
-                              ? formatAda(prereqs.withdrawableNowLovelace)
-                              : "0.00 ADA (spent)"}
-                          </strong>
+                          <span className="muted small">Withdrawable Now</span>
+                          <div className="inline-token-amount">
+                            <TokenBadgeSvg symbol="tADA" />
+                            <strong>
+                              {isUnspent
+                                ? formatAda(prereqs.withdrawableNowLovelace)
+                                : "0.00 tADA (spent)"}
+                            </strong>
+                          </div>
+                        </div>
+                        <div>
+                          <span className="muted small">
+                            {isUnspent ? "Locked in UTxO" : "Historical Lock Amount"}
+                          </span>
+                          <div className="inline-token-amount">
+                            <TokenBadgeSvg symbol="tADA" />
+                            <span>{formatAda(stream.heldLovelace)}</span>
+                          </div>
                         </div>
                       </div>
-                      <div>
-                        <span className="muted small">
-                          {isUnspent ? "Locked in UTxO" : "Historical Lock Amount"}
+
+                      <div className="stream-schedule small muted">
+                        <span>Start: {formatChainUtc(stream.datum.startTime)}</span>
+                        <span>End: {formatChainUtc(stream.datum.endTime)}</span>
+                        <span>
+                          Recovery: {formatChainUtc(stream.datum.recoveryTime)}
                         </span>
-                        <div>{formatAda(stream.heldLovelace)}</div>
                       </div>
+                      {renderAccountingMetaTags(stream.accountingMetadata, true)}
                     </div>
 
-                    <div className="stream-schedule small muted">
-                      <span>Start: {formatChainUtc(stream.datum.startTime)}</span>
-                      <span>End: {formatChainUtc(stream.datum.endTime)}</span>
-                      <span>
-                        Recovery: {formatChainUtc(stream.datum.recoveryTime)}
-                      </span>
+                    {/* Lace CIP-30 Preprod Claim Card */}
+                    <div className="claim-box">
+                      <div className="section-header">
+                        <div>
+                          <h3>Beneficiary Claim (Lace CIP-30 · Preprod)</h3>
+                          <p className="muted small">
+                            Uses published vesting reference script{" "}
+                            <code>
+                              {manifest
+                                ? `${shortenHash(manifest.referenceScripts.vesting.txHash, 10, 6)}#${manifest.referenceScripts.vesting.outputIndex}`
+                                : "—"}
+                            </code>
+                            . Signing stays inside Lace — mnemonics and private
+                            keys never touch the server.
+                          </p>
+                        </div>
+                        <div className="hero-actions">
+                          {laceApi ? (
+                            <>
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                onClick={() =>
+                                  void refreshWalletInspection(laceApi)
+                                }
+                                disabled={walletBusy || claiming}
+                              >
+                                <IconRefresh size={15} />
+                                <span>
+                                  {walletBusy
+                                    ? "Checking..."
+                                    : "Refresh Lace Checks"}
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                onClick={handleDisconnectWallet}
+                                disabled={claiming}
+                              >
+                                Disconnect Lace
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn-secondary"
+                              onClick={() => void handleConnectLace()}
+                              disabled={walletBusy}
+                            >
+                              <IconWallet size={15} />
+                              <span>
+                                {walletBusy
+                                  ? "Connecting Lace..."
+                                  : "Connect Lace (Preprod)"}
+                              </span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {walletError && (
+                        <div className="error-box small-gap">
+                          <div>
+                            <strong>Lace Connection Error:</strong> {walletError}
+                          </div>
+                        </div>
+                      )}
+
+                      {walletState && (
+                        <div className="chain-meta-strip small-gap">
+                          <div className="chain-meta-cell">
+                            <span className="kicker">Connected Address</span>
+                            <span className="mono small">
+                              {shortenHash(walletState.changeAddress, 16, 12)}
+                            </span>
+                          </div>
+                          <div className="chain-meta-cell">
+                            <span className="kicker">Wallet UTxOs / Collateral</span>
+                            <span className="tabular-nums small">
+                              {walletState.utxoCount} UTxO(s) ·{" "}
+                              {walletState.collateralCount} collateral
+                            </span>
+                          </div>
+                        </div>
+                      )}
+
+                      <ul className="check-list">
+                        {checkList.map((chk) => (
+                          <li
+                            key={chk.label}
+                            className={`check-item ${chk.ok ? "check-ok" : "check-fail"}`}
+                          >
+                            <span className="check-badge">
+                              {chk.ok ? "PASS" : "FAIL"}
+                            </span>
+                            <div>
+                              <strong>{chk.label}</strong>
+                              <div className="small muted">{chk.detail}</div>
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+
+                      {claimError && (
+                        <div className="error-box small-gap">
+                          <div>
+                            <strong>Claim Failed:</strong> {claimError}
+                          </div>
+                        </div>
+                      )}
+
+                      {claimTxHash && (
+                        <div className="success-box small-gap">
+                          <div>
+                            <strong>Claim Transaction Submitted:</strong>{" "}
+                            <span className="mono">{claimTxHash}</span>
+                          </div>
+                          <div className="hero-actions">
+                            {renderCopyButton(
+                              "claim-tx-hash",
+                              claimTxHash,
+                              "Copy Tx Hash",
+                            )}
+                            <a
+                              href={cardanoscanTxUrl(network, claimTxHash)}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="link"
+                            >
+                              <span>Cardanoscan</span>
+                              <IconExternal size={14} />
+                            </a>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="claim-actions">
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          disabled={!prereqs.canClaim || claiming || !laceApi}
+                          onClick={() => void handleClaimWithLace()}
+                        >
+                          <IconWallet size={16} />
+                          <span>
+                            {claiming
+                              ? "Building & Signing in Lace..."
+                              : `Claim ${formatAda(prereqs.withdrawableNowLovelace)} with Lace`}
+                          </span>
+                        </button>
+                      </div>
                     </div>
-                    {renderAccountingMetaTags(stream.accountingMetadata, true)}
+                  </>
+                );
+              })()}
+          </section>
+        )}
+
+        {/* Main Read-Only Dashboard Overview */}
+        {!isClaimViewOpen && (
+          <div className="og-panel-enter" key={`overview-${activeProfile}`}>
+            {/* 2. Hero / Chain State, Treasury & Policy Section */}
+            <section id="overview-section" className="hero-shell">
+              <div className="hero-header-bar">
+                <div>
+                  <p className="kicker">
+                    OuroLabs · Cardano {network} · {activeProfile}.json
+                  </p>
+                  <h1>Autonomous Grant Treasury</h1>
+                </div>
+                <div className="hero-actions">
+                  <span className="pill tabular-nums">
+                    Auto-poll 15s ·{" "}
+                    {dashboard
+                      ? `Window rem ${formatCountdownMs(periodRemainingMs)}`
+                      : loading
+                        ? "Syncing tip..."
+                        : "Idle"}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => void loadAll(true)}
+                    disabled={loading || refreshing}
+                  >
+                    <IconRefresh size={15} />
+                    <span>
+                      {refreshing ? "Refreshing..." : "Refresh Chain State"}
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="hero-split">
+                {/* Left Card: Treasury Balance (WALLET NFT) & Chain Clock */}
+                <article className="card-white">
+                  <div className="section-header">
+                    <div>
+                      <p className="kicker">Treasury Vault Balance</p>
+                      <h2>Smart Wallet Treasury</h2>
+                    </div>
+                    <span
+                      className={`badge ${
+                        dashboard
+                          ? dashboard.treasury.hasWalletNft
+                            ? "ok"
+                            : "err"
+                          : ""
+                      }`}
+                    >
+                      {dashboard
+                        ? dashboard.treasury.hasWalletNft
+                          ? "WALLET NFT Verified"
+                          : "WALLET NFT Missing"
+                        : "Checking NFT..."}
+                    </span>
                   </div>
 
-                  {/* Lace CIP-30 Preprod Claim Box */}
-                  <div className="claim-box">
-                    <div className="section-header">
-                      <div>
-                        <h3>Beneficiary Claim (Lace CIP-30 · Preprod)</h3>
-                        <p className="muted small">
-                          Uses published vesting reference script{" "}
-                          <span className="mono">
-                            {manifest
-                              ? `${shortenHash(manifest.referenceScripts.vesting.txHash, 10, 6)}#${manifest.referenceScripts.vesting.outputIndex}`
-                              : "—"}
+                  <div className="treasury-hero-balance">
+                    <AdaStreamCoin />
+                    <div className="display-figure">
+                      {dashboard
+                        ? formatAda(dashboard.treasury.lovelace)
+                        : loading
+                          ? "Syncing..."
+                          : "—"}
+                    </div>
+                    <TokenBadgeSvg symbol="tADA" />
+                  </div>
+
+                  {dashboard && dashboard.treasury.otherAssets.length > 0 && (
+                    <div className="pill-row">
+                      {dashboard.treasury.otherAssets.map((asset) => (
+                        <span key={asset.unit} className="pill tabular-nums">
+                          <TokenBadgeSvg symbol={inferTokenSymbol(asset.unit)} />
+                          <span>
+                            {asset.quantity} {inferTokenSymbol(asset.unit)}
                           </span>
-                          . Signing stays inside Lace — mnemonics and private
-                          keys never touch the server.
-                        </p>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="chain-meta-strip small-gap">
+                    <div className="chain-meta-cell">
+                      <span className="kicker">Chain Clock (blocks/latest)</span>
+                      <strong>
+                        {dashboard
+                          ? formatChainUtc(dashboard.chainTip.timeMs)
+                          : loading
+                            ? "Syncing chain tip..."
+                            : "Unavailable"}
+                      </strong>
+                      <span className="muted small tabular-nums">
+                        Block #{dashboard?.chainTip.height ?? "—"} · Slot{" "}
+                        {dashboard?.chainTip.slot ?? "—"} · Epoch{" "}
+                        {dashboard?.chainTip.epoch ?? "—"}
+                      </span>
+                    </div>
+
+                    <div className="chain-meta-cell">
+                      <span className="kicker">Smart Wallet UTxO</span>
+                      <span className="mono small">
+                        {dashboard?.treasury.utxoRef
+                          ? shortenHash(dashboard.treasury.utxoRef, 12, 8)
+                          : "Not found on chain"}
+                      </span>
+                      <div className="pill-row">
+                        {dashboard?.treasury.utxoRef &&
+                          renderCopyButton(
+                            "hero-wallet-utxo",
+                            dashboard.treasury.utxoRef,
+                            "Copy UTxO Ref",
+                          )}
+                        {manifest &&
+                          renderCopyButton(
+                            "hero-wallet-addr",
+                            manifest.scriptAddresses.wallet,
+                            "Copy Address",
+                          )}
                       </div>
-                      <div className="hero-actions">
-                        {laceApi ? (
-                          <>
-                            <button
-                              type="button"
-                              className="btn-secondary"
-                              onClick={() =>
-                                void refreshWalletInspection(laceApi)
-                              }
-                              disabled={walletBusy || claiming}
-                            >
-                              {walletBusy ? "Checking..." : "Refresh Lace"}
-                            </button>
-                            <button
-                              type="button"
-                              className="btn-secondary"
-                              onClick={handleDisconnectWallet}
-                              disabled={claiming}
-                            >
-                              Disconnect
-                            </button>
-                          </>
-                        ) : (
-                          <button
-                            type="button"
-                            className="btn-secondary"
-                            onClick={() => void handleConnectLace()}
-                            disabled={walletBusy}
-                          >
-                            {walletBusy
-                              ? "Connecting Lace..."
-                              : "Connect Lace (Preprod)"}
-                          </button>
-                        )}
+                    </div>
+                  </div>
+                </article>
+
+                {/* Right Dark Slab: Rolling Period Cap & stream_guard Policy Rules */}
+                <article className="dark-slab">
+                  <div className="section-header">
+                    <div>
+                      <p className="kicker">Spending Controls</p>
+                      <h2>Rolling Period Cap</h2>
+                    </div>
+                    <span className="pill tabular-nums">
+                      {dashboard
+                        ? `${dashboard.periodUsage.utilizationPercent}% used`
+                        : "—"}
+                    </span>
+                  </div>
+
+                  <div className="rollup-metric-value" style={{ color: "#ffffff" }}>
+                    {dashboard
+                      ? `${formatAda(dashboard.periodUsage.activeSpentLovelace)} / ${formatAda(dashboard.periodUsage.maxSpendLovelace, 0)}`
+                      : manifest
+                        ? `0.00 tADA / ${formatAda(BigInt(manifest.parameters.periodLimit.maxSpendLovelace), 0)}`
+                        : "—"}
+                  </div>
+                  <div className="small muted tabular-nums">
+                    Remaining headroom:{" "}
+                    <strong>
+                      {dashboard
+                        ? formatAda(dashboard.periodUsage.activeRemainingLovelace)
+                        : "—"}
+                    </strong>{" "}
+                    · Window{" "}
+                    {formatDurationMs(
+                      manifest?.parameters.periodLimit.intervalMs ?? 3_600_000,
+                    )}
+                  </div>
+
+                  <div className="progress-track" aria-label="Period budget usage">
+                    <div
+                      className="progress-fill"
+                      style={{
+                        width: `${dashboard?.periodUsage.utilizationPercent ?? 0}%`,
+                      }}
+                    />
+                  </div>
+
+                  <div
+                    style={{
+                      borderTop: "1.5px solid #262925",
+                      marginTop: "0.9rem",
+                      paddingTop: "0.9rem",
+                    }}
+                  >
+                    <h3
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: "0.45rem",
+                      }}
+                    >
+                      <IconShield size={16} />
+                      <span>stream_guard Policy Rules</span>
+                    </h3>
+                    <dl className="compact-dl">
+                      <dt>Max Release / Stream</dt>
+                      <dd>
+                        {manifest
+                          ? formatAda(
+                              BigInt(
+                                manifest.parameters.streamGuard
+                                  .maxReleaseLovelace,
+                              ),
+                            )
+                          : "—"}
+                      </dd>
+                      <dt>Min Duration / Min Grace</dt>
+                      <dd>
+                        {manifest
+                          ? `${formatDurationMs(manifest.parameters.streamGuard.minDurationMs)} · ${formatDurationMs(manifest.parameters.streamGuard.minGraceMs)}`
+                          : "—"}
+                      </dd>
+                      <dt>Multisig Threshold</dt>
+                      <dd>
+                        {threshold} of {members.length} signers
+                      </dd>
+                      <dt>Configured Locker</dt>
+                      <dd className="address-row">
+                        <span className="mono">
+                          {manifest ? shortenHash(manifest.locker.hash, 10, 8) : "—"}
+                        </span>
+                      </dd>
+                    </dl>
+                    <p className="muted small" style={{ marginBottom: 0, marginTop: "0.75rem" }}>
+                      Validator disclosure: <code>stream_guard</code> is
+                      unit-tested and self-reviewed (not independently reviewed by
+                      an external firm).
+                    </p>
+                  </div>
+                </article>
+              </div>
+
+              <div className="hero-wave-footer">
+                <HeroStreamWave />
+              </div>
+            </section>
+
+            {/* 3a. Operations & Treasury Rollup */}
+            <section id="rollup-section" className="card section-spacer">
+              <div className="section-header">
+                <div>
+                  <p className="kicker">Treasury Accounting</p>
+                  <h2>Operations &amp; Treasury Rollup</h2>
+                  <p className="muted small">
+                    Read-only aggregation computed strictly from verified
+                    Preprod treasury chain data (<code>WALLET</code> NFT
+                    provenance), excluding unverified UTxOs.
+                  </p>
+                </div>
+                <div className="pill-row">
+                  {statusFilter !== "all" && (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() => setStatusFilter("all")}
+                    >
+                      Clear Status ({statusFilter}) ×
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => navigateToSection("active-streams-section")}
+                  >
+                    Jump to Streams ↓
+                  </button>
+                </div>
+              </div>
+
+              {loading && !dashboard ? (
+                <p className="muted">
+                  Computing operations rollup from chain state...
+                </p>
+              ) : !health?.configured ? (
+                <div className="empty-state">
+                  Configure a Preprod provider key in{" "}
+                  <code>frontend/.env.local</code> to compute operations rollups.
+                </div>
+              ) : error && !dashboard ? (
+                <div className="empty-state">
+                  Operations rollup unavailable until chain queries succeed.
+                </div>
+              ) : dashboard ? (
+                <>
+                  <div className="rollup-metrics-grid">
+                    <div className="rollup-metric-tile">
+                      <span className="kicker">Treasury ADA Balance</span>
+                      <div className="rollup-metric-value inline-token-amount">
+                        <TokenBadgeSvg symbol="tADA" />
+                        <span>
+                          {formatAda(
+                            dashboard.operationsSummary.treasuryBalanceLovelace,
+                          )}
+                        </span>
                       </div>
                     </div>
 
-                    {walletError && (
-                      <div className="error-box small-gap">
-                        <strong>Lace Connection Error:</strong> {walletError}
+                    <div className="rollup-metric-tile">
+                      <span className="kicker">Open Verified Locked</span>
+                      <div className="rollup-metric-value inline-token-amount">
+                        <TokenBadgeSvg symbol="tADA" />
+                        <span>
+                          {formatAda(
+                            dashboard.operationsSummary
+                              .openVerifiedStreamsLockedLovelace,
+                          )}
+                        </span>
                       </div>
-                    )}
+                    </div>
 
-                    <ul className="check-list">
-                      {checkList.map((chk) => (
-                        <li
-                          key={chk.label}
-                          className={`check-item ${chk.ok ? "check-ok" : "check-fail"}`}
-                        >
-                          <span className="check-badge">
-                            {chk.ok ? "PASS" : "FAIL"}
+                    <div className="rollup-metric-tile">
+                      <span className="kicker">Claimable Right Now</span>
+                      <div className="rollup-metric-value inline-token-amount">
+                        <TokenBadgeSvg symbol="tADA" />
+                        <span>
+                          {formatAda(
+                            dashboard.operationsSummary
+                              .totalWithdrawableNowLovelace,
+                          )}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="rollup-metric-tile">
+                      <span className="kicker">Period Headroom</span>
+                      <div className="rollup-metric-value inline-token-amount">
+                        <TokenBadgeSvg symbol="tADA" />
+                        <span>
+                          {formatAda(
+                            dashboard.operationsSummary.periodHeadroomLovelace,
+                          )}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="rollup-subgrid">
+                    <div className="rollup-panel">
+                      <div className="section-header">
+                        <h3>Open Verified Stream Statuses</h3>
+                        {dashboard.operationsSummary.unverifiedExcludedCount >
+                          0 && (
+                          <span className="pill pill-unverified">
+                            {dashboard.operationsSummary.unverifiedExcludedCount}{" "}
+                            unverified excluded
                           </span>
-                          <div>
-                            <strong>{chk.label}</strong>
-                            <div className="small muted">{chk.detail}</div>
-                          </div>
-                        </li>
-                      ))}
-                    </ul>
-
-                    {claimError && (
-                      <div className="error-box small-gap">
-                        <strong>Claim Failed:</strong> {claimError}
+                        )}
                       </div>
-                    )}
-
-                    {claimTxHash && (
-                      <div className="success-box small-gap">
-                        <strong>Claim Transaction Submitted:</strong>{" "}
-                        <a
-                          href={cardanoscanTxUrl(network, claimTxHash)}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="mono link"
-                        >
-                          {claimTxHash} ↗
-                        </a>
+                      <div className="status-count-grid">
+                        {(
+                          [
+                            [
+                              "Vesting",
+                              "Vesting in progress",
+                              dashboard.operationsSummary
+                                .vestingInProgressCount,
+                            ],
+                            [
+                              "Fully Vested",
+                              "Fully vested",
+                              dashboard.operationsSummary.fullyVestedCount,
+                            ],
+                            [
+                              "Recoverable",
+                              "Past recovery",
+                              dashboard.operationsSummary.pastRecoveryCount,
+                            ],
+                            [
+                              "Scheduled",
+                              "Scheduled",
+                              dashboard.operationsSummary.scheduledCount,
+                            ],
+                          ] as const
+                        ).map(([statusKey, label, count]) => (
+                          <button
+                            key={statusKey}
+                            type="button"
+                            className={`status-count-btn ${statusFilter === statusKey ? "active" : ""}`}
+                            onClick={() => handleSelectStatusFromRollup(statusKey)}
+                          >
+                            <span className="small muted">{label}</span>
+                            <span className="status-count-num">{count}</span>
+                          </button>
+                        ))}
                       </div>
-                    )}
+                    </div>
 
-                    <div className="claim-actions">
-                      <button
-                        type="button"
-                        className="btn-primary"
-                        disabled={!prereqs.canClaim || claiming || !laceApi}
-                        onClick={() => void handleClaimWithLace()}
-                      >
-                        {claiming
-                          ? "Building & Signing in Lace..."
-                          : `Claim ${formatAda(prereqs.withdrawableNowLovelace)} with Lace`}
-                      </button>
+                    <div className="rollup-panel">
+                      <div className="section-header">
+                        <h3>Upcoming Unlocks (UTC Date)</h3>
+                        <span className="small muted">
+                          Remaining unvested milestones
+                        </span>
+                      </div>
+                      {dashboard.operationsSummary.upcomingUnlocksByDate
+                        .length === 0 ? (
+                        <div className="empty-state">
+                          No remaining unvested UTC unlock milestones across
+                          open verified streams.
+                        </div>
+                      ) : (
+                        <div className="category-table-wrap">
+                          <table className="category-table">
+                            <thead>
+                              <tr>
+                                <th>UTC Date</th>
+                                <th>Streams</th>
+                                <th>Unlocking ADA</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {dashboard.operationsSummary.upcomingUnlocksByDate.map(
+                                (day) => (
+                                  <tr key={day.dateUtc}>
+                                    <td className="mono">{day.dateUtc}</td>
+                                    <td>{day.streamCount}</td>
+                                    <td>
+                                      <span className="inline-token-amount">
+                                        <TokenBadgeSvg symbol="tADA" />
+                                        <strong>
+                                          {formatAda(day.totalAmountLovelace)}
+                                        </strong>
+                                      </span>
+                                    </td>
+                                  </tr>
+                                ),
+                              )}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
                     </div>
                   </div>
                 </>
-              );
-            })()
-          ) : null}
-        </section>
-      )}
+              ) : (
+                <div className="empty-state">
+                  No treasury rollup state loaded yet.
+                </div>
+              )}
+            </section>
 
-      {!selectedStreamRef && (
-        <>
-          {/* Top KPI Cards */}
-          <section className="kpi-grid">
-        <article className="card">
-          <h2>Treasury Balance</h2>
-          <div className="kpi-value">
-            {dashboard
-              ? formatAda(dashboard.treasury.lovelace)
-              : loading
-                ? "Loading..."
-                : "—"}
-          </div>
-          <dl className="compact-dl">
-            <dt>Smart Wallet UTxO</dt>
-            <dd className="mono">
-              {dashboard?.treasury.utxoRef
-                ? shortenHash(dashboard.treasury.utxoRef, 12, 8)
-                : "Not found on chain"}
-            </dd>
-            <dt>WALLET NFT</dt>
-            <dd>
-              {dashboard
-                ? dashboard.treasury.hasWalletNft
-                  ? "Verified (qty 1)"
-                  : "Missing NFT"
-                : "—"}
-            </dd>
-            <dt>Non-ADA Assets</dt>
-            <dd>
-              {dashboard
-                ? dashboard.treasury.otherAssets.length === 0
-                  ? "ADA only"
-                  : `${dashboard.treasury.otherAssets.length} token(s)`
-                : "—"}
-            </dd>
-          </dl>
-        </article>
-
-        <article className="card">
-          <h2>Period Usage</h2>
-          <div className="kpi-value">
-            {dashboard
-              ? `${formatAda(dashboard.periodUsage.activeSpentLovelace)} / ${formatAda(dashboard.periodUsage.maxSpendLovelace, 0)}`
-              : loading
-                ? "Loading..."
-                : manifest
-                  ? `0.00 / ${formatAda(BigInt(manifest.parameters.periodLimit.maxSpendLovelace), 0)}`
-                  : "—"}
-          </div>
-          <div className="progress-track" aria-label="Period budget usage">
-            <div
-              className="progress-fill"
-              style={{
-                width: `${dashboard?.periodUsage.utilizationPercent ?? 0}%`,
-              }}
-            />
-          </div>
-          <dl className="compact-dl">
-            <dt>Remaining This Window</dt>
-            <dd>
-              {dashboard
-                ? formatAda(dashboard.periodUsage.activeRemainingLovelace)
-                : "—"}
-            </dd>
-            <dt>Active Window ({formatDurationMs(manifest?.parameters.periodLimit.intervalMs ?? 3_600_000)})</dt>
-            <dd className="small">
-              {dashboard
-                ? `${formatChainUtc(dashboard.periodUsage.activePeriodStartMs)} → ${formatChainUtc(dashboard.periodUsage.activePeriodEndMs)}`
-                : "—"}
-            </dd>
-            <dt>On-Chain Period Datum</dt>
-            <dd className="small">
-              {dashboard?.periodUsage.storedPeriodEndMs
-                ? dashboard.periodUsage.rolledOverSinceLastSpend
-                  ? `Rolled over (prev spent ${formatAda(dashboard.periodUsage.storedAccSpendLovelace)})`
-                  : `Active (${formatAda(dashboard.periodUsage.storedAccSpendLovelace)} recorded)`
-                : "No spend recorded yet"}
-            </dd>
-          </dl>
-        </article>
-
-        <article className="card">
-          <h2>Guard &amp; Multisig Parameters</h2>
-          <dl className="compact-dl">
-            <dt>Max Release / Stream (stream_guard)</dt>
-            <dd>
-              {manifest
-                ? formatAda(BigInt(manifest.parameters.streamGuard.maxReleaseLovelace))
-                : "—"}
-            </dd>
-            <dt>Min Vesting Duration / Min Grace</dt>
-            <dd>
-              {manifest
-                ? `${formatDurationMs(manifest.parameters.streamGuard.minDurationMs)} duration · ${formatDurationMs(manifest.parameters.streamGuard.minGraceMs)} grace`
-                : "—"}
-            </dd>
-            <dt>Period Cap (lovelace_spending_period_limit)</dt>
-            <dd>
-              {manifest
-                ? `${formatAda(BigInt(manifest.parameters.periodLimit.maxSpendLovelace))} per ${formatDurationMs(manifest.parameters.periodLimit.intervalMs)}`
-                : "—"}
-            </dd>
-            <dt>Smart Wallet Threshold</dt>
-            <dd>
-              {threshold} of {members.length} signers
-            </dd>
-            <dt>Configured Locker</dt>
-            <dd className="mono">
-              {manifest ? shortenHash(manifest.locker.hash, 12, 8) : "—"}
-            </dd>
-          </dl>
-        </article>
-      </section>
-
-      {/* Operations Rollup (Read-only) */}
-      <section className="card section-spacer">
-        <div className="section-header">
-          <div>
-            <h2>Operations Rollup</h2>
-            <p className="muted small">
-              Read-only summary derived strictly from verified Preprod treasury
-              chain data and active window headroom (excluding unverified UTxOs).
-            </p>
-          </div>
-          <div className="pill-row">
-            {statusFilter !== "all" && (
-              <button
-                type="button"
-                className="btn-secondary"
-                onClick={() => setStatusFilter("all")}
-              >
-                Status: {statusFilter} ×
-              </button>
-            )}
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={() => scrollToElement("active-streams-section")}
+            {/* 3b. Programs & Categories (Label 67400 Public Accounting) */}
+            <section
+              id="programs-categories-section"
+              className="card section-spacer"
             >
-              Jump to Streams ↓
-            </button>
-          </div>
-        </div>
-
-        {loading && !dashboard ? (
-          <p className="muted">Computing operations rollup from chain state...</p>
-        ) : !health?.configured ? (
-          <div className="empty-state">
-            Configure a Preprod provider key in <code>frontend/.env.local</code>{" "}
-            to compute read-only treasury operations rollups.
-          </div>
-        ) : error && !dashboard ? (
-          <div className="empty-state">
-            Operations rollup unavailable until chain queries succeed.
-          </div>
-        ) : dashboard ? (
-          <>
-            <div className="rollup-metrics-grid">
-              <div className="rollup-metric-tile">
-                <span className="muted small">Treasury ADA Balance</span>
-                <div className="rollup-metric-value">
-                  {formatAda(dashboard.operationsSummary.treasuryBalanceLovelace)}
+              <div className="section-header">
+                <div>
+                  <p className="kicker">Public Accounting Visibility</p>
+                  <h2>
+                    Programs &amp; Categories (Label{" "}
+                    {OUROGRANTS_ACCOUNTING_METADATA_LABEL} Public Accounting)
+                  </h2>
+                  <p className="muted small">
+                    Aggregated from optional transaction metadata label{" "}
+                    <code>{OUROGRANTS_ACCOUNTING_METADATA_LABEL}</code> across{" "}
+                    <strong>verified</strong> treasury releases only (
+                    <code>WALLET</code> NFT provenance). Label 67400 metadata is
+                    strictly public accounting visibility and is never enforced
+                    on-chain; spending rules remain enforced by{" "}
+                    <code>lovelace_spending_period_limit</code> and the
+                    unit-tested, self-reviewed <code>stream_guard</code>{" "}
+                    validator.
+                  </p>
                 </div>
-              </div>
-              <div className="rollup-metric-tile">
-                <span className="muted small">Open Verified Streams Locked</span>
-                <div className="rollup-metric-value">
-                  {formatAda(
-                    dashboard.operationsSummary.openVerifiedStreamsLockedLovelace,
-                  )}
-                </div>
-              </div>
-              <div className="rollup-metric-tile">
-                <span className="muted small">Claimable Right Now (Verified)</span>
-                <div className="rollup-metric-value">
-                  {formatAda(
-                    dashboard.operationsSummary.totalWithdrawableNowLovelace,
-                  )}
-                </div>
-              </div>
-              <div className="rollup-metric-tile">
-                <span className="muted small">Current-Period Headroom</span>
-                <div className="rollup-metric-value">
-                  {formatAda(dashboard.operationsSummary.periodHeadroomLovelace)}
-                </div>
-              </div>
-            </div>
-
-            <div className="rollup-subgrid">
-              <div className="rollup-panel">
-                <div className="section-header">
-                  <h3>Open Verified Stream Statuses</h3>
-                  {dashboard.operationsSummary.unverifiedExcludedCount > 0 && (
-                    <span className="pill pill-unverified">
-                      {dashboard.operationsSummary.unverifiedExcludedCount}{" "}
-                      unverified excluded
+                <div className="pill-row">
+                  {dashboard && (
+                    <span className="pill">
+                      {dashboard.categoryBreakdown.length} category bucket(s)
                     </span>
                   )}
-                </div>
-                <div className="status-count-grid">
-                  {(
-                    [
-                      [
-                        "Vesting",
-                        "Vesting in progress",
-                        dashboard.operationsSummary.vestingInProgressCount,
-                      ],
-                      [
-                        "Fully Vested",
-                        "Fully vested",
-                        dashboard.operationsSummary.fullyVestedCount,
-                      ],
-                      [
-                        "Recoverable",
-                        "Past recovery",
-                        dashboard.operationsSummary.pastRecoveryCount,
-                      ],
-                      [
-                        "Scheduled",
-                        "Scheduled",
-                        dashboard.operationsSummary.scheduledCount,
-                      ],
-                    ] as const
-                  ).map(([statusKey, label, count]) => (
+                  {categoryFilter !== "all" && (
                     <button
-                      key={statusKey}
                       type="button"
-                      className={`status-count-btn ${statusFilter === statusKey ? "active" : ""}`}
-                      onClick={() => handleSelectStatusFromRollup(statusKey)}
+                      className="btn-secondary"
+                      onClick={() => setCategoryFilter("all")}
                     >
-                      <span className="small muted">{label}</span>
-                      <span className="status-count-num">{count}</span>
+                      Clear Filter ({categoryFilter}) ×
                     </button>
-                  ))}
+                  )}
                 </div>
               </div>
 
-              <div className="rollup-panel">
-                <div className="section-header">
-                  <h3>Upcoming Unlocks (UTC Date)</h3>
-                  <span className="small muted">Remaining unvested milestones</span>
+              {loading && !dashboard ? (
+                <p className="muted">
+                  Aggregating transaction accounting metadata...
+                </p>
+              ) : !health?.configured ? (
+                <div className="empty-state">
+                  Configure a Preprod provider key in{" "}
+                  <code>frontend/.env.local</code> to inspect category &amp;
+                  program spend breakdowns.
                 </div>
-                {dashboard.operationsSummary.upcomingUnlocksByDate.length === 0 ? (
-                  <div className="empty-state">
-                    No remaining unvested UTC unlock milestones across open
-                    verified streams.
-                  </div>
-                ) : (
-                  <div className="category-table-wrap">
-                    <table className="category-table">
-                      <thead>
-                        <tr>
-                          <th>UTC Date</th>
-                          <th>Streams</th>
-                          <th>Unlocking ADA</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {dashboard.operationsSummary.upcomingUnlocksByDate.map(
-                          (day) => (
-                            <tr key={day.dateUtc}>
-                              <td className="mono">{day.dateUtc}</td>
-                              <td>{day.streamCount}</td>
-                              <td>
-                                <strong>{formatAda(day.totalAmountLovelace)}</strong>
-                              </td>
-                            </tr>
-                          ),
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </div>
-            </div>
+              ) : !dashboard || dashboard.categoryBreakdown.length === 0 ? (
+                <div className="empty-state">
+                  No verified treasury releases recorded yet for accounting
+                  categorization.
+                </div>
+              ) : (
+                <div className="category-table-wrap">
+                  <table className="category-table">
+                    <thead>
+                      <tr>
+                        <th>Category</th>
+                        <th>Programs</th>
+                        <th>Verified Releases</th>
+                        <th>Active Locked</th>
+                        <th>Active Vested</th>
+                        <th>Action</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {dashboard.categoryBreakdown.map((row) => {
+                        const isSelected = categoryFilter === row.category;
+                        return (
+                          <tr
+                            key={row.category}
+                            className={isSelected ? "category-row-active" : ""}
+                          >
+                            <td>
+                              <span className="pill meta-category">
+                                {row.category}
+                              </span>
+                            </td>
+                            <td className="small">
+                              {row.programs.length > 0 ? (
+                                <div className="pill-row">
+                                  {row.programs.map((prog) => (
+                                    <span key={prog} className="pill meta-program">
+                                      {prog}
+                                    </span>
+                                  ))}
+                                </div>
+                              ) : (
+                                <span className="muted">—</span>
+                              )}
+                            </td>
+                            <td>
+                              <span className="inline-token-amount">
+                                <TokenBadgeSvg symbol="tADA" />
+                                <strong>{formatAda(row.releasedLovelace)}</strong>
+                              </span>{" "}
+                              <span className="muted small">
+                                ({row.releaseCount} tx)
+                              </span>
+                            </td>
+                            <td>
+                              {formatAda(row.activeLockedLovelace)}{" "}
+                              <span className="muted small">
+                                ({row.activeStreamCount})
+                              </span>
+                            </td>
+                            <td>{formatAda(row.activeVestedLovelace)}</td>
+                            <td>
+                              <button
+                                type="button"
+                                className={`category-filter-btn ${isSelected ? "active" : ""}`}
+                                onClick={() =>
+                                  setCategoryFilter((prev) =>
+                                    prev === row.category ? "all" : row.category,
+                                  )
+                                }
+                              >
+                                {isSelected ? "Clear Filter" : "Filter Category"}
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
 
-            {dashboard.operationsSummary.categorySpend.length > 0 && (
-              <div className="rollup-category-strip">
-                <span className="small muted">Verified category rollup:</span>
-                {dashboard.operationsSummary.categorySpend.map((cat) => (
-                  <button
-                    key={cat.category}
-                    type="button"
-                    className={`category-filter-btn ${categoryFilter === cat.category ? "active" : ""}`}
-                    onClick={() => {
-                      setCategoryFilter((prev) =>
-                        prev === cat.category ? "all" : cat.category,
-                      );
-                      scrollToElement("active-streams-section");
-                    }}
-                  >
-                    {cat.category} ({formatAda(cat.releasedLovelace)})
-                  </button>
-                ))}
-                <button
-                  type="button"
-                  className="btn-copy"
-                  onClick={() => scrollToElement("programs-categories-section")}
-                >
-                  Full Category Table ↓
-                </button>
-              </div>
-            )}
-          </>
-        ) : (
-          <div className="empty-state">No treasury rollup state loaded yet.</div>
-        )}
-      </section>
-
-      {/* Programs & Categories (Public Accounting Visibility) */}
-      <section id="programs-categories-section" className="card section-spacer">
-        <div className="section-header">
-          <div>
-            <h2>Programs &amp; Categories (Public Accounting Visibility)</h2>
-            <p className="muted small">
-              Aggregated from optional transaction metadata label{" "}
-              <code>{OUROGRANTS_ACCOUNTING_METADATA_LABEL}</code> across{" "}
-              <strong>verified</strong> treasury releases (WALLET NFT provenance).
-              Metadata is strictly public accounting visibility and is never
-              enforced on-chain; treasury limits are enforced by{" "}
-              <code>lovelace_spending_period_limit</code> and the unit-tested,
-              self-reviewed <code>stream_guard</code> validator.
-            </p>
-          </div>
-          <div className="pill-row">
-            {dashboard && (
-              <span className="pill">
-                {dashboard.categoryBreakdown.length} category bucket(s)
-              </span>
-            )}
-            {categoryFilter !== "all" && (
-              <button
-                type="button"
-                className="btn-secondary"
-                onClick={() => setCategoryFilter("all")}
+            {/* 4. Streams, Timeline & Deployed Contracts */}
+            <div id="streams-contracts-section">
+              <section
+                id="active-streams-section"
+                className="card section-spacer"
               >
-                Show All ({categoryFilter}) ×
-              </button>
-            )}
-          </div>
-        </div>
-
-        {loading && !dashboard ? (
-          <p className="muted">Aggregating transaction accounting metadata...</p>
-        ) : !health?.configured ? (
-          <div className="empty-state">
-            Configure a Preprod provider key in <code>frontend/.env.local</code>{" "}
-            to inspect category &amp; program spend breakdowns.
-          </div>
-        ) : !dashboard || dashboard.categoryBreakdown.length === 0 ? (
-          <div className="empty-state">
-            No verified treasury releases recorded yet for accounting
-            categorization.
-          </div>
-        ) : (
-          <div className="category-table-wrap">
-            <table className="category-table">
-              <thead>
-                <tr>
-                  <th>Category</th>
-                  <th>Programs</th>
-                  <th>Verified Releases</th>
-                  <th>Active Locked</th>
-                  <th>Active Vested</th>
-                </tr>
-              </thead>
-              <tbody>
-                {dashboard.categoryBreakdown.map((row) => {
-                  const isSelected = categoryFilter === row.category;
-                  return (
-                    <tr
-                      key={row.category}
-                      className={isSelected ? "category-row-active" : ""}
-                    >
-                      <td>
+                <div className="section-header">
+                  <div>
+                    <p className="kicker">Linear Vesting UTxOs</p>
+                    <h2>Active Vesting Streams (Live Chain-Time Ticker)</h2>
+                    <p className="muted small">
+                      UTxOs at{" "}
+                      <code>
+                        {manifest
+                          ? shortenHash(manifest.scriptAddresses.vesting, 14, 8)
+                          : "vesting"}
+                      </code>{" "}
+                      whose inline <code>VestingDatum.locker</code> matches{" "}
+                      <code>
+                        {manifest
+                          ? shortenHash(manifest.locker.hash, 10, 6)
+                          : "manifest"}
+                      </code>
+                      {dashboard && dashboard.ignoredVestingUtxoCount > 0
+                        ? ` (${dashboard.ignoredVestingUtxoCount} unrelated shared-contract UTxO(s) filtered out)`
+                        : ""}
+                      .
+                    </p>
+                  </div>
+                  {dashboard && (
+                    <div className="pill-row">
+                      {(categoryFilter !== "all" || statusFilter !== "all") && (
                         <button
                           type="button"
-                          className={`category-filter-btn ${isSelected ? "active" : ""}`}
-                          onClick={() =>
-                            setCategoryFilter((prev) =>
-                              prev === row.category ? "all" : row.category,
-                            )
-                          }
+                          className="btn-secondary"
+                          onClick={() => {
+                            setCategoryFilter("all");
+                            setStatusFilter("all");
+                          }}
                         >
-                          {row.category}
+                          Clear Filter ×
                         </button>
-                      </td>
-                      <td className="small">
-                        {row.programs.length > 0 ? (
-                          <div className="pill-row">
-                            {row.programs.map((prog) => (
-                              <span key={prog} className="pill meta-program">
-                                {prog}
-                              </span>
-                            ))}
-                          </div>
-                        ) : (
-                          <span className="muted">—</span>
-                        )}
-                      </td>
-                      <td>
-                        <strong>{formatAda(row.releasedLovelace)}</strong>{" "}
-                        <span className="muted small">
-                          ({row.releaseCount} tx)
+                      )}
+                      <span className="pill">
+                        {dashboard.streamTotals.verifiedCount} verified ·{" "}
+                        {formatAda(
+                          dashboard.streamTotals.verifiedLockedLovelace,
+                        )}{" "}
+                        locked
+                      </span>
+                      {dashboard.streamTotals.unverifiedCount > 0 && (
+                        <span className="pill pill-unverified">
+                          {dashboard.streamTotals.unverifiedCount} unverified
+                          (excluded)
                         </span>
-                      </td>
-                      <td>
-                        {formatAda(row.activeLockedLovelace)}{" "}
-                        <span className="muted small">
-                          ({row.activeStreamCount})
-                        </span>
-                      </td>
-                      <td>{formatAda(row.activeVestedLovelace)}</td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
-
-      {/* Active Vesting Streams & Live Chain-Time Ticker */}
-      <section id="active-streams-section" className="card section-spacer">
-        <div className="section-header">
-          <div>
-            <h2>Active Vesting Streams (Live Chain-Time Ticker)</h2>
-            <p className="muted small">
-              UTxOs at{" "}
-              <span className="mono">
-                {manifest ? shortenHash(manifest.scriptAddresses.vesting, 14, 8) : "vesting"}
-              </span>{" "}
-              whose inline <code>VestingDatum.locker</code> matches{" "}
-              <span className="mono">
-                {manifest ? shortenHash(manifest.locker.hash, 10, 6) : "manifest"}
-              </span>
-              {dashboard && dashboard.ignoredVestingUtxoCount > 0
-                ? ` (${dashboard.ignoredVestingUtxoCount} unrelated shared-contract UTxO(s) filtered out)`
-                : ""}
-              .
-            </p>
-          </div>
-          {dashboard && (
-            <div className="pill-row">
-              {(categoryFilter !== "all" || statusFilter !== "all") && (
-                <button
-                  type="button"
-                  className="btn-copy"
-                  onClick={() => {
-                    setCategoryFilter("all");
-                    setStatusFilter("all");
-                  }}
-                >
-                  Clear filters ×
-                </button>
-              )}
-              <span className="pill">
-                {dashboard.streamTotals.verifiedCount} verified ·{" "}
-                {formatAda(dashboard.streamTotals.verifiedLockedLovelace)} locked ·{" "}
-                {formatAda(dashboard.streamTotals.verifiedVestedLovelace)} vested
-              </span>
-              {dashboard.streamTotals.unverifiedCount > 0 && (
-                <span className="pill pill-unverified">
-                  {dashboard.streamTotals.unverifiedCount} unverified (excluded from totals)
-                </span>
-              )}
-            </div>
-          )}
-        </div>
-
-        {loading && !dashboard ? (
-          <p className="muted">Querying linear_vesting UTxOs from Preprod...</p>
-        ) : !health?.configured ? (
-          <div className="empty-state">
-            Configure a Preprod provider key in <code>frontend/.env.local</code>{" "}
-            to query active vesting streams.
-          </div>
-        ) : dashboard && filteredStreams.length === 0 ? (
-          <div className="empty-state">
-            {categoryFilter !== "all" || statusFilter !== "all" ? (
-              <>
-                <strong>
-                  No active streams matching filter
-                  {categoryFilter !== "all" ? ` category "${categoryFilter}"` : ""}
-                  {statusFilter !== "all" ? ` status "${statusFilter}"` : ""}.
-                </strong>{" "}
-                <button
-                  type="button"
-                  className="btn-copy"
-                  onClick={() => {
-                    setCategoryFilter("all");
-                    setStatusFilter("all");
-                  }}
-                >
-                  Clear filters
-                </button>
-              </>
-            ) : (
-              <>
-                <strong>No active streams currently locked</strong> for locker{" "}
-                <span className="mono">
-                  {manifest ? shortenHash(manifest.locker.hash, 10, 6) : ""}
-                </span>
-                . Previously settled streams are listed in the Activity Timeline
-                below.
-              </>
-            )}
-          </div>
-        ) : dashboard ? (
-          <div className="stream-list">
-            {filteredStreams.map((stream) => (
-              <div
-                className={`stream-card ${stream.verified ? "" : "stream-unverified"}`}
-                key={stream.outRef}
-              >
-                <div className="stream-top">
-                  <div>
-                    <a
-                      href={cardanoscanTxUrl(network, stream.txHash)}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="mono link"
-                    >
-                      {shortenHash(stream.txHash, 12, 8)}#{stream.outputIndex}
-                    </a>
-                  <div className="small muted">
-                    Beneficiary:{" "}
-                    <span className="mono">
-                      {shortenHash(stream.datum.beneficiary.hash, 12, 8)}
-                    </span>
-                  </div>
-                  {renderAccountingMetaTags(stream.accountingMetadata, false)}
-                </div>
-                  <div className="badge-group">
-                    <span
-                      className={`status-pill ${stream.verified ? "status-verified" : "status-unverified"}`}
-                    >
-                      {stream.verified ? "Verified" : "Unverified"}
-                    </span>
-                    <span
-                      className={`status-pill status-${stream.status.toLowerCase().replace(/\s+/g, "-")}`}
-                    >
-                      {stream.status}
-                    </span>
-                  </div>
+                      )}
+                    </div>
+                  )}
                 </div>
 
-                {!stream.verified && (
-                  <p className="unverified-note small">
-                    Unverified stream: the transaction that created this UTxO did
-                    not spend the treasury wallet UTxO carrying the WALLET NFT
-                    (excluded from verified totals).
+                {loading && !dashboard ? (
+                  <p className="muted">
+                    Querying linear_vesting UTxOs from {network}...
                   </p>
-                )}
-
-                <div className="progress-track">
+                ) : !health?.configured ? (
+                  <div className="empty-state">
+                    Configure a Preprod provider key in{" "}
+                    <code>frontend/.env.local</code> to query active vesting
+                    streams.
+                  </div>
+                ) : dashboard && filteredStreams.length === 0 ? (
+                  <div className="empty-state">
+                    {categoryFilter !== "all" || statusFilter !== "all" ? (
+                      <>
+                        <span>
+                          <strong>No active streams matching filter</strong>
+                          {categoryFilter !== "all"
+                            ? ` category "${categoryFilter}"`
+                            : ""}
+                          {statusFilter !== "all"
+                            ? ` status "${statusFilter}"`
+                            : ""}
+                          .
+                        </span>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          onClick={() => {
+                            setCategoryFilter("all");
+                            setStatusFilter("all");
+                          }}
+                        >
+                          Clear Filter
+                        </button>
+                      </>
+                    ) : (
+                      <span>
+                        <strong>No active streams currently locked</strong> for
+                        locker{" "}
+                        <code>
+                          {manifest
+                            ? shortenHash(manifest.locker.hash, 10, 6)
+                            : ""}
+                        </code>
+                        . Settled streams appear in Activity Timeline below.
+                      </span>
+                    )}
+                  </div>
+                ) : dashboard ? (
                   <div
-                    className="progress-fill ok-fill"
-                    style={{ width: `${stream.vestedPercent}%` }}
-                  />
-                </div>
-
-                <div className="stream-metrics">
-                  <div>
-                    <span className="muted small">Vested (at chain tip)</span>
-                    <div>
-                      <strong>{formatAda(stream.vestedLovelace)}</strong> /{" "}
-                      {formatAda(stream.totalAdaLovelace)} ({stream.vestedPercent}%)
-                    </div>
-                  </div>
-                  <div>
-                    <span className="muted small">Claimable Now</span>
-                    <div>
-                      <strong>{formatAda(stream.claimableNowLovelace)}</strong>
-                    </div>
-                  </div>
-                  <div>
-                    <span className="muted small">Locked in UTxO</span>
-                    <div>{formatAda(stream.heldLovelace)}</div>
-                  </div>
-                </div>
-
-                <div className="stream-schedule small muted">
-                  <span>Start: {formatChainUtc(stream.datum.startTime)}</span>
-                  <span>End: {formatChainUtc(stream.datum.endTime)}</span>
-                  <span>Recovery: {formatChainUtc(stream.datum.recoveryTime)}</span>
-                  <span className="stream-link-actions">
-                    <a
-                      href={streamHashHref(stream.txHash, stream.outputIndex)}
-                      className="link"
-                      onClick={() =>
-                        openStreamHash(
-                          streamHashHref(stream.txHash, stream.outputIndex),
-                        )
-                      }
-                    >
-                      Open Claim View →
-                    </a>
-                    <button
-                      type="button"
-                      className="btn-copy"
-                      onClick={() =>
-                        void handleCopy(
-                          stream.outRef,
-                          `${window.location.origin}/${streamHashHref(stream.txHash, stream.outputIndex)}`,
-                        )
-                      }
-                    >
-                      {copiedText === stream.outRef ? "Copied" : "Copy Link"}
-                    </button>
-                  </span>
-                </div>
-              </div>
-            ))}
-          </div>
-        ) : null}
-      </section>
-
-      {/* Activity Timeline */}
-      <section className="card section-spacer">
-        <div className="section-header">
-          <div>
-            <h2>Activity Timeline</h2>
-            <p className="muted small">
-              Chronological on-chain events across the deployed treasury,
-              settings, reference scripts, and matching vesting streams.
-            </p>
-          </div>
-          {dashboard && (
-            <span className="pill">{dashboard.activity.length} event(s)</span>
-          )}
-        </div>
-
-        {loading && !dashboard ? (
-          <p className="muted">Loading Preprod transaction history...</p>
-        ) : !dashboard || filteredActivity.length === 0 ? (
-          <div className="empty-state">
-            {categoryFilter !== "all"
-              ? `No chain activity recorded for category “${categoryFilter}”.`
-              : "No chain activity available yet."}
-          </div>
-        ) : (
-          <div className="timeline">
-            {filteredActivity.map((event) => (
-              <div
-                className={`timeline-item ${event.verified ? "" : "timeline-unverified"}`}
-                key={event.txHash}
-              >
-                <div className="timeline-left">
-                  <div className="badge-group">
-                    <span className="event-kind">{event.kind}</span>
-                    <span
-                      className={`status-pill ${event.verified ? "status-verified" : "status-unverified"}`}
-                    >
-                      {event.verified ? "Verified" : "Unverified"}
-                    </span>
-                  </div>
-                  <div className="small muted">
-                    Block #{event.blockHeight} · {formatChainUtc(event.blockTimeMs)}
-                  </div>
-                </div>
-                  <div className="timeline-center">
-                    <div>{event.summary}</div>
-                    {renderAccountingMetaTags(event.accountingMetadata, false)}
-                    {event.streamRef && (
-                    <div className="small muted mono">
-                      Stream UTxO:{" "}
-                      <a
-                        href={`#stream=${event.streamRef}`}
-                        className="link"
-                        onClick={() => openStreamHash(`#stream=${event.streamRef}`)}
-                      >
-                        {shortenHash(event.streamRef, 12, 8)}
-                      </a>
-                    </div>
-                  )}
-                </div>
-                <div className="timeline-right">
-                  {event.lovelaceDelta && (
-                    <span className="delta">{event.lovelaceDelta}</span>
-                  )}
-                  <a
-                    href={cardanoscanTxUrl(network, event.txHash)}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="mono link small"
+                    className="stream-list og-panel-enter"
+                    key={`streams-${categoryFilter}-${statusFilter}`}
                   >
-                    {shortenHash(event.txHash, 10, 6)} ↗
-                  </a>
+                    {filteredStreams.map((stream) => (
+                      <div
+                        className={`stream-card ${stream.verified ? "" : "stream-unverified"}`}
+                        key={stream.outRef}
+                      >
+                        <div className="stream-top">
+                          <div>
+                            <a
+                              href={cardanoscanTxUrl(network, stream.txHash)}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="mono link"
+                            >
+                              <span>
+                                {shortenHash(stream.txHash, 12, 8)}#
+                                {stream.outputIndex}
+                              </span>
+                              <IconExternal size={14} />
+                            </a>
+                            <div className="address-row small muted">
+                              <span>
+                                Beneficiary:{" "}
+                                <span className="mono">
+                                  {shortenHash(
+                                    stream.datum.beneficiary.hash,
+                                    12,
+                                    8,
+                                  )}
+                                </span>
+                              </span>
+                              {renderCopyButton(
+                                `beneficiary-${stream.outRef}`,
+                                stream.datum.beneficiary.hash,
+                                "Copy Beneficiary",
+                              )}
+                            </div>
+                            {renderAccountingMetaTags(
+                              stream.accountingMetadata,
+                              false,
+                            )}
+                          </div>
+                          <div className="badge-group">
+                            <span
+                              className={`status-pill ${stream.verified ? "status-verified" : "status-unverified"}`}
+                            >
+                              {stream.verified ? "Verified" : "Unverified"}
+                            </span>
+                            <span
+                              className={`status-pill status-${stream.status.toLowerCase().replace(/\s+/g, "-")}`}
+                            >
+                              {stream.status}
+                            </span>
+                          </div>
+                        </div>
+
+                        {!stream.verified && (
+                          <p className="unverified-note small">
+                            Unverified stream: the transaction that created this
+                            UTxO did not spend the treasury wallet UTxO carrying
+                            the WALLET NFT (excluded from verified totals).
+                          </p>
+                        )}
+
+                        <div className="progress-track">
+                          <div
+                            className="progress-fill ok-fill"
+                            style={{ width: `${stream.vestedPercent}%` }}
+                          />
+                        </div>
+
+                        <div className="stream-metrics">
+                          <div>
+                            <span className="muted small">
+                              Vested (at chain tip)
+                            </span>
+                            <div className="inline-token-amount">
+                              <TokenBadgeSvg symbol="tADA" />
+                              <strong>{formatAda(stream.vestedLovelace)}</strong>
+                              <span className="muted small">
+                                / {formatAda(stream.totalAdaLovelace)} (
+                                {stream.vestedPercent}%)
+                              </span>
+                            </div>
+                          </div>
+                          <div>
+                            <span className="muted small">Claimable Now</span>
+                            <div className="inline-token-amount">
+                              <TokenBadgeSvg symbol="tADA" />
+                              <strong>
+                                {formatAda(stream.claimableNowLovelace)}
+                              </strong>
+                            </div>
+                          </div>
+                          <div>
+                            <span className="muted small">Locked in UTxO</span>
+                            <div className="inline-token-amount">
+                              <TokenBadgeSvg symbol="tADA" />
+                              <span>{formatAda(stream.heldLovelace)}</span>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="stream-schedule small muted">
+                          <span>
+                            Start: {formatChainUtc(stream.datum.startTime)}
+                          </span>
+                          <span>End: {formatChainUtc(stream.datum.endTime)}</span>
+                          <span>
+                            Recovery:{" "}
+                            {formatChainUtc(stream.datum.recoveryTime)}
+                          </span>
+                          <span className="stream-link-actions">
+                            {renderCopyButton(
+                              `ref-${stream.outRef}`,
+                              stream.outRef,
+                              "Copy Stream Ref",
+                            )}
+                            {renderCopyButton(
+                              `link-${stream.outRef}`,
+                              buildClaimLinkUrl(
+                                typeof window !== "undefined"
+                                  ? window.location.origin
+                                  : "",
+                                stream.txHash,
+                                stream.outputIndex,
+                              ),
+                              "Copy Claim Link",
+                            )}
+                            <a
+                              href={streamHashHref(
+                                stream.txHash,
+                                stream.outputIndex,
+                              )}
+                              className="btn-secondary"
+                              onClick={(e) => {
+                                e.preventDefault();
+                                openStreamHash(
+                                  streamHashHref(
+                                    stream.txHash,
+                                    stream.outputIndex,
+                                  ),
+                                );
+                              }}
+                            >
+                              Open Claim View →
+                            </a>
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </section>
+
+              {/* Activity Timeline */}
+              <section className="card section-spacer">
+                <div className="section-header">
+                  <div>
+                    <p className="kicker">On-Chain History</p>
+                    <h2>Activity Timeline</h2>
+                    <p className="muted small">
+                      Chronological on-chain events across settings,
+                      smart_wallet, reference scripts, and locker-matched
+                      vesting streams.
+                    </p>
+                  </div>
+                  {dashboard && (
+                    <span className="pill">
+                      {filteredActivity.length} event(s)
+                    </span>
+                  )}
+                </div>
+
+                {loading && !dashboard ? (
+                  <p className="muted">
+                    Loading {network} transaction history...
+                  </p>
+                ) : !dashboard || filteredActivity.length === 0 ? (
+                  <div className="empty-state">
+                    {categoryFilter !== "all"
+                      ? `No chain activity recorded for category “${categoryFilter}”.`
+                      : "No chain activity available yet."}
+                  </div>
+                ) : (
+                  <div
+                    className="timeline og-panel-enter"
+                    key={`timeline-${categoryFilter}`}
+                  >
+                    {filteredActivity.map((event) => (
+                      <div
+                        className={`timeline-item ${event.verified ? "" : "timeline-unverified"}`}
+                        key={event.txHash}
+                      >
+                        <div>
+                          <div className="badge-group">
+                            <span className="event-kind">{event.kind}</span>
+                            <span
+                              className={`status-pill ${event.verified ? "status-verified" : "status-unverified"}`}
+                            >
+                              {event.verified ? "Verified" : "Unverified"}
+                            </span>
+                          </div>
+                          <div className="small muted tabular-nums">
+                            Block #{event.blockHeight} ·{" "}
+                            {formatChainUtc(event.blockTimeMs)}
+                          </div>
+                        </div>
+
+                        <div>
+                          <div>{event.summary}</div>
+                          {renderAccountingMetaTags(
+                            event.accountingMetadata,
+                            false,
+                          )}
+                          {event.streamRef && (
+                            <div className="small muted mono">
+                              Stream UTxO:{" "}
+                              <a
+                                href={`#stream=${event.streamRef}`}
+                                className="link"
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  openStreamHash(`#stream=${event.streamRef}`);
+                                }}
+                              >
+                                {shortenHash(event.streamRef, 12, 8)}
+                              </a>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="timeline-right">
+                          {event.lovelaceDelta && (
+                            <span className="delta inline-token-amount">
+                              <TokenBadgeSvg symbol="tADA" />
+                              <span>{event.lovelaceDelta}</span>
+                            </span>
+                          )}
+                          <div className="pill-row">
+                            {renderCopyButton(
+                              `tx-${event.txHash}`,
+                              event.txHash,
+                              "Copy Tx",
+                            )}
+                            <a
+                              href={cardanoscanTxUrl(network, event.txHash)}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="mono link small"
+                            >
+                              <span>{shortenHash(event.txHash, 8, 6)}</span>
+                              <IconExternal size={13} />
+                            </a>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              {/* Deployed Addresses & Reference Scripts */}
+              {manifest && (
+                <section
+                  id="deployed-contracts-section"
+                  className="card section-spacer"
+                >
+                  <div className="section-header">
+                    <div>
+                      <p className="kicker">
+                        Manifest: deployments/{activeProfile}.json · {network}
+                      </p>
+                      <h2>Deployed Script Addresses &amp; Reference Scripts</h2>
+                    </div>
+                  </div>
+
+                  <div className="deployed-grid">
+                    <div>
+                      <h3>Script &amp; Treasury Addresses</h3>
+                      <dl className="compact-dl">
+                        {(
+                          [
+                            ["smart_wallet (treasury)", manifest.scriptAddresses.wallet],
+                            ["settings", manifest.scriptAddresses.settings],
+                            ["linear_vesting", manifest.scriptAddresses.vesting],
+                            [
+                              "reference_script_store",
+                              manifest.scriptAddresses.referenceScriptStore,
+                            ],
+                          ] as const
+                        ).map(([label, addr]) => (
+                          <div key={label} className="kv-row">
+                            <dt>{label}</dt>
+                            <dd className="address-row">
+                              <a
+                                href={cardanoscanAddressUrl(network, addr)}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="mono link"
+                              >
+                                <span>{shortenHash(addr, 16, 12)}</span>
+                                <IconExternal size={13} />
+                              </a>
+                              {renderCopyButton(
+                                `addr-${label}`,
+                                addr,
+                                "Copy Address",
+                              )}
+                            </dd>
+                          </div>
+                        ))}
+                      </dl>
+                    </div>
+
+                    <div>
+                      <h3>Policy IDs &amp; Script Hashes</h3>
+                      <dl className="compact-dl">
+                        {(
+                          [
+                            ["settings", manifest.policyIds.settings],
+                            ["smart_wallet", manifest.policyIds.smartWallet],
+                            ["WALLET NFT Unit", manifest.walletNftUnit],
+                            ["linear_vesting", manifest.scriptHashes.vesting],
+                            [
+                              "lovelace_spending_period_limit",
+                              manifest.scriptHashes.periodLimit,
+                            ],
+                            ["stream_guard", manifest.scriptHashes.streamGuard],
+                          ] as const
+                        ).map(([label, val]) => (
+                          <div key={label} className="kv-row">
+                            <dt>{label}</dt>
+                            <dd className="address-row">
+                              <span className="mono">
+                                {shortenHash(val, 14, 10)}
+                              </span>
+                              {renderCopyButton(`hash-${label}`, val, "Copy")}
+                            </dd>
+                          </div>
+                        ))}
+                      </dl>
+                    </div>
+                  </div>
+
+                  <h3 className="ref-heading">Published Reference Script Out-Refs</h3>
+                  <div className="ref-list">
+                    {Object.entries(manifest.referenceScripts).map(
+                      ([role, ref]) => {
+                        const outRef = `${ref.txHash}#${ref.outputIndex}`;
+                        return (
+                          <div className="ref-item" key={role}>
+                            <span className="pill">{role}</span>
+                            <a
+                              href={cardanoscanTxUrl(network, ref.txHash)}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="mono link small"
+                            >
+                              <span>
+                                {shortenHash(ref.txHash, 10, 6)}#
+                                {ref.outputIndex}
+                              </span>
+                              <IconExternal size={13} />
+                            </a>
+                            <span className="mono small muted">
+                              {shortenHash(ref.scriptHash, 8, 6)}
+                            </span>
+                            {renderCopyButton(
+                              `refscript-${role}`,
+                              outRef,
+                              "Copy OutRef",
+                            )}
+                          </div>
+                        );
+                      },
+                    )}
+                  </div>
+                </section>
+              )}
+            </div>
+
+            {/* 6. Off-Chain CLI Operations Reference Card */}
+            <section id="cli-reference-section" className="card section-spacer">
+              <div className="section-header">
+                <div>
+                  <p className="kicker">Operator &amp; SDK Reference</p>
+                  <h2>Off-Chain CLI &amp; Builder Conventions</h2>
+                  <p className="muted small">
+                    Read-only reference for treasury administrators. Treasury
+                    release, batch, and recovery signing remains exclusively in
+                    CLI / multisig wallets (<code>off-chain/.env.local</code>)
+                    and never enters the browser UI or local proxy. Batch spec
+                    helpers and label {OUROGRANTS_ACCOUNTING_METADATA_LABEL}{" "}
+                    metadata are off-chain conventions for public accounting
+                    visibility, not on-chain enforcement; on-chain spending rules
+                    remain guarded by <code>lovelace_spending_period_limit</code>{" "}
+                    and the unit-tested, self-reviewed <code>stream_guard</code>{" "}
+                    validator.
+                  </p>
                 </div>
               </div>
-            ))}
+
+              <div className="cli-grid">
+                {OFFCHAIN_SDK_BUILDERS.map((entry) => (
+                  <div key={entry.symbol} className="cli-tile">
+                    <div className="badge-group">
+                      <code>{entry.symbol}</code>
+                      <span className="small muted">{entry.kind}</span>
+                    </div>
+                    <p className="small secondary" style={{ marginBottom: 0 }}>
+                      {entry.note}
+                    </p>
+                  </div>
+                ))}
+              </div>
+
+              <div className="cli-cmd-bar">
+                <code className="small">{CLI_RELEASE_TEMPLATE}</code>
+                {renderCopyButton(
+                  "cli-release-cmd",
+                  CLI_RELEASE_TEMPLATE,
+                  "Copy Command",
+                )}
+              </div>
+            </section>
           </div>
         )}
-      </section>
-
-      {/* Deployed Addresses & Reference Scripts */}
-      {manifest && (
-        <section className="card section-spacer">
-          <h2>
-            Deployed Addresses &amp; Reference Scripts (deployments/{activeProfile}.json · {network})
-          </h2>
-          <div className="deployed-grid">
-            <div>
-              <h3>Script Addresses</h3>
-              <dl className="compact-dl">
-                {(
-                  [
-                    ["Treasury (smart_wallet)", manifest.scriptAddresses.wallet],
-                    ["Settings", manifest.scriptAddresses.settings],
-                    ["Linear Vesting", manifest.scriptAddresses.vesting],
-                    [
-                      "Reference Script Store",
-                      manifest.scriptAddresses.referenceScriptStore,
-                    ],
-                  ] as const
-                ).map(([label, addr]) => (
-                  <div key={label} className="kv-row">
-                    <dt>{label}</dt>
-                    <dd className="address-row">
-                      <a
-                        href={cardanoscanAddressUrl(network, addr)}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="mono link"
-                      >
-                        {addr}
-                      </a>
-                      <button
-                        type="button"
-                        className="btn-copy"
-                        onClick={() => void handleCopy(label, addr)}
-                      >
-                        {copiedText === label ? "Copied" : "Copy"}
-                      </button>
-                    </dd>
-                  </div>
-                ))}
-              </dl>
-            </div>
-
-            <div>
-              <h3>Policy IDs &amp; Script Hashes</h3>
-              <dl className="compact-dl">
-                {(
-                  [
-                    ["smart_wallet Policy ID", manifest.policyIds.smartWallet],
-                    ["WALLET NFT Unit", manifest.walletNftUnit],
-                    ["settings Policy ID", manifest.policyIds.settings],
-                    ["linear_vesting Hash", manifest.scriptHashes.vesting],
-                    ["period_limit Hash", manifest.scriptHashes.periodLimit],
-                    ["stream_guard Hash", manifest.scriptHashes.streamGuard],
-                  ] as const
-                ).map(([label, val]) => (
-                  <div key={label} className="kv-row">
-                    <dt>{label}</dt>
-                    <dd className="mono">{val}</dd>
-                  </div>
-                ))}
-              </dl>
-            </div>
-          </div>
-
-          <h3 className="ref-heading">Published Reference Script Out-Refs</h3>
-          <div className="ref-list">
-            {Object.entries(manifest.referenceScripts).map(([role, ref]) => (
-              <div className="ref-item" key={role}>
-                <span className="pill">{role}</span>
-                <a
-                  href={cardanoscanTxUrl(network, ref.txHash)}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="mono link small"
-                >
-                  {shortenHash(ref.txHash, 12, 8)}#{ref.outputIndex} ↗
-                </a>
-                <span className="mono small muted">
-                  hash {shortenHash(ref.scriptHash, 10, 6)}
-                </span>
-              </div>
-            ))}
-          </div>
-        </section>
-      )}
-        </>
-      )}
-    </main>
+      </main>
+    </>
   );
 }
