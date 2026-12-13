@@ -2,16 +2,23 @@ import { describe, expect, it } from "vitest";
 
 import { type ActivityEvent, type StreamViewModel } from "./ourogrants-data.js";
 import {
+  advanceStreamForChainTime,
   buildClaimLinkUrl,
   CLI_RELEASE_TEMPLATE,
+  EXECUTION_MODULES,
   filterDashboardActivity,
   filterDashboardStreams,
+  formatCliReleaseCommand,
   formatCountdownMs,
+  formatLaceButtonText,
   formatLaceNavbarStatus,
   inferTokenSymbol,
   normalizeProfileParam,
   OFFCHAIN_SDK_BUILDERS,
   parseStreamRefInput,
+  PRESET_CATEGORY_CHIPS,
+  resolvePageViewFromHash,
+  sanitizeUserMessage,
 } from "./ui-helpers.js";
 
 const SAMPLE_HASH_A = "a".repeat(64);
@@ -173,5 +180,56 @@ describe("OuroGrants frontend UI helpers", () => {
       "milestoneTrancheSpecs",
       "recoverStream / recover",
     ]);
+  });
+
+  it("resolves views, formats CLI release planner commands, and sanitizes internal error strings", () => {
+    expect(resolvePageViewFromHash(`#stream=${SAMPLE_HASH_A}#0`)).toBe("claim");
+    expect(resolvePageViewFromHash("#overview")).toBe("overview");
+    expect(resolvePageViewFromHash("#streams")).toBe("streams");
+    expect(resolvePageViewFromHash("#contracts")).toBe("contracts");
+    expect(resolvePageViewFromHash("#unknown")).toBeNull();
+
+    expect(EXECUTION_MODULES.map((m) => m.tabLabel)).toEqual([
+      "Linear Streams",
+      "Treasury Vault",
+      "Batch Payroll · SDK and CLI",
+      "Milestone Grants · SDK and CLI",
+    ]);
+    expect(PRESET_CATEGORY_CHIPS).toEqual(["Grants", "Payroll", "Tooling", "Milestones"]);
+
+    expect(
+      formatCliReleaseCommand({
+        beneficiary: "addr_test1qrecipient",
+        amountAda: "50",
+        durationMinutes: "60",
+        program: "Core Q4",
+        category: "Tooling",
+      }),
+    ).toBe(
+      'just release addr_test1qrecipient 50 60 --program "Core Q4" --category "Tooling"',
+    );
+
+    expect(
+      sanitizeUserMessage("Missing BLOCKFROST_PROJECT_ID in frontend/.env.local"),
+    ).toBe("Live chain service is unavailable right now. Please try again shortly.");
+    expect(sanitizeUserMessage("Lace wallet not detected")).toBe("Lace wallet not detected");
+
+    expect(formatLaceButtonText({ connected: false })).toEqual({
+      label: "Connect Wallet",
+      isSynced: false,
+    });
+    expect(formatLaceButtonText({ connected: true, wrongNetwork: false })).toEqual({
+      label: "Connect",
+      isSynced: true,
+    });
+
+    const baseStream = makeSampleStream({ txHash: SAMPLE_HASH_A, status: "Scheduled" });
+    const halfway = advanceStreamForChainTime(
+      baseStream,
+      baseStream.datum.startTime +
+        (baseStream.datum.endTime - baseStream.datum.startTime) / 2,
+    );
+    expect(halfway.status).toBe("Vesting");
+    expect(halfway.claimableNowLovelace).toBeGreaterThan(0n);
   });
 });

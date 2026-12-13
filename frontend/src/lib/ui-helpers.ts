@@ -154,3 +154,182 @@ export function formatLaceNavbarStatus(params: {
     addr.length > 18 ? `${addr.slice(0, 12)}…${addr.slice(-6)}` : addr;
   return { label: `Lace Preprod · ${short || "Ready"}`, tone: "ok" };
 }
+
+export type PageView = "home" | "overview" | "streams" | "contracts" | "claim";
+
+export type ExecutionModuleKey = "linear" | "vault" | "payroll" | "milestones";
+
+export interface ExecutionModuleSpec {
+  key: ExecutionModuleKey;
+  tabLabel: string;
+  badge: string;
+  eyebrow: string;
+  title: string;
+  description: string;
+  targetView: PageView;
+  ctaLabel: string;
+  policyLabel: string;
+}
+
+export const EXECUTION_MODULES: readonly ExecutionModuleSpec[] = [
+  {
+    key: "linear",
+    tabLabel: "Linear Streams",
+    badge: "Live",
+    eyebrow: "On-chain UTxO receipt",
+    title: "Second-by-second linear vesting",
+    description:
+      "Each stream locks ADA under linear_vesting rules. Recipients verify prerequisites and claim vested ADA directly in the browser with Lace.",
+    targetView: "streams",
+    ctaLabel: "Open Streams",
+    policyLabel: "2-of-3 approval",
+  },
+  {
+    key: "vault",
+    tabLabel: "Treasury Vault",
+    badge: "Live",
+    eyebrow: "NFT-gated smart wallet",
+    title: "Smart wallet treasury & rolling caps",
+    description:
+      "Every treasury spend must preserve the wallet NFT, obey rolling period spending limits, and clear unit-tested and self-reviewed stream_guard checks.",
+    targetView: "overview",
+    ctaLabel: "Open Overview",
+    policyLabel: "Period spend limit",
+  },
+  {
+    key: "payroll",
+    tabLabel: "Batch Payroll · SDK and CLI",
+    badge: "SDK and CLI",
+    eyebrow: "Off-chain builder · releaseBatch",
+    title: "Atomic multi-recipient payroll runs",
+    description:
+      "Combine multiple linear ADA streams in one transaction using payrollRunSpecs with cumulative period tracking and Label 67400 public accounting.",
+    targetView: "contracts",
+    ctaLabel: "Contracts & CLI",
+    policyLabel: "Off-chain convention",
+  },
+  {
+    key: "milestones",
+    tabLabel: "Milestone Grants · SDK and CLI",
+    badge: "SDK and CLI",
+    eyebrow: "Off-chain builder · milestoneTrancheSpecs",
+    title: "Staged tranche releases per team",
+    description:
+      "Schedule chronological ADA tranches that unlock across delivery dates while the wallet admin can reconfigure treasury parameters as needed.",
+    targetView: "contracts",
+    ctaLabel: "Contracts & CLI",
+    policyLabel: "Public accounting",
+  },
+] as const;
+
+export const PRESET_CATEGORY_CHIPS = [
+  "Grants",
+  "Payroll",
+  "Tooling",
+  "Milestones",
+] as const;
+
+export function resolvePageViewFromHash(hash: string): PageView | null {
+  const clean = hash.trim().toLowerCase();
+  if (clean.startsWith("#stream=")) return "claim";
+  if (clean === "#overview") return "overview";
+  if (clean === "#streams") return "streams";
+  if (clean === "#contracts") return "contracts";
+  if (clean === "#claim") return "claim";
+  if (clean === "#home") return "home";
+  return null;
+}
+
+export function formatCliReleaseCommand(input: {
+  beneficiary: string;
+  amountAda: string;
+  durationMinutes: string;
+  program?: string;
+  category?: string;
+}): string {
+  const addr = input.beneficiary.trim() || "<beneficiary_addr>";
+  const ada = input.amountAda.trim() || "25";
+  const mins = input.durationMinutes.trim() || "120";
+  const program = (input.program ?? "").trim();
+  const category = (input.category ?? "").trim();
+  const safeQuote = (val: string) => val.replace(/["`$\\]/g, "");
+  let cmd = `just release ${addr} ${ada} ${mins}`;
+  if (program) cmd += ` --program "${safeQuote(program)}"`;
+  if (category) cmd += ` --category "${safeQuote(category)}"`;
+  return cmd;
+}
+
+export function sanitizeUserMessage(message: string): string {
+  const trimmed = message.trim();
+  if (!trimmed) {
+    return "Unable to complete request right now. Please try again.";
+  }
+  if (
+    /\.env|deployments\/|BLOCKFROST|DEMETER|MNEMONIC|127\.0\.0\.1|localhost|blocks\/latest|PROXY/i.test(
+      trimmed,
+    )
+  ) {
+    return "Live chain service is unavailable right now. Please try again shortly.";
+  }
+  return trimmed;
+}
+
+export function formatLaceButtonText(params: {
+  connected: boolean;
+  wrongNetwork?: boolean;
+}): { label: string; isSynced: boolean } {
+  if (!params.connected) {
+    return { label: "Connect Wallet", isSynced: false };
+  }
+  if (params.wrongNetwork) {
+    return { label: "Connect · Wrong Network", isSynced: false };
+  }
+  return { label: "Connect", isSynced: true };
+}
+
+/** Advances a StreamViewModel snapshot live to `chainTimeMs` using exact linear vesting rules. */
+export function advanceStreamForChainTime(
+  stream: StreamViewModel,
+  chainTimeMs: number,
+): StreamViewModel {
+  const { startTime, endTime, recoveryTime } = stream.datum;
+  const total = stream.totalAdaLovelace;
+  let vestedLovelace = 0n;
+  if (chainTimeMs >= endTime) {
+    vestedLovelace = total;
+  } else if (chainTimeMs > startTime && endTime > startTime) {
+    const elapsed = BigInt(Math.floor(chainTimeMs - startTime));
+    const duration = BigInt(Math.floor(endTime - startTime));
+    vestedLovelace = (total * elapsed) / duration;
+  }
+
+  const requiredRemainderLovelace =
+    total > vestedLovelace ? total - vestedLovelace : 0n;
+  let claimableNowLovelace = 0n;
+  if (chainTimeMs >= endTime) {
+    claimableNowLovelace = stream.heldLovelace;
+  } else if (stream.heldLovelace > requiredRemainderLovelace) {
+    claimableNowLovelace = stream.heldLovelace - requiredRemainderLovelace;
+  }
+
+  let status: StreamStatus = "Scheduled";
+  if (chainTimeMs > recoveryTime) {
+    status = "Recoverable";
+  } else if (chainTimeMs >= endTime) {
+    status = "Fully Vested";
+  } else if (chainTimeMs > startTime) {
+    status = "Vesting";
+  }
+
+  const vestedPercent =
+    total > 0n ? Number((vestedLovelace * 10_000n) / total) / 100 : 0;
+
+  return {
+    ...stream,
+    vestedLovelace,
+    requiredRemainderLovelace,
+    claimableNowLovelace,
+    vestedPercent,
+    status,
+  };
+}
