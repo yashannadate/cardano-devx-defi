@@ -14,6 +14,7 @@
 
 - **Live Web App (Vercel)**: [https://ourogrants.vercel.app](https://ourogrants.vercel.app) *(serves the UI, public Preprod manifest, and serverless `/api/*` proxy; live chain telemetry requires `BLOCKFROST_PROJECT_ID` or `DEMETER_API_KEY` set in Vercel Environment Variables, or running `just frontend` locally)*
 - **Demo Video**: [Watch on Google Drive](https://drive.google.com/drive/folders/1f19SBGRS770Fe3yxFy8OuwVw_yBdjMIl?usp=sharing)
+- **Pitch Deck (PDF)**: [`pitch/OuroGrants-Pitch.pdf`](pitch/OuroGrants-Pitch.pdf)
 
 ---
 
